@@ -1,4 +1,4 @@
-# Watch Dogs: Legion — DX12 HDR Fix (PQ Dither + 2.2 Gamma)
+# Watch Dogs: Legion HDR Fix (PQ Dither + 2.2 Gamma EOTF Emulation)
 
 A standalone, zero-dependency Python patcher that fixes Ubisoft's two DX12 HDR shader bugs directly in the game's archive (`data_win64\patch.dat` & `patch.fat`) — **no ReShade, RenoDX, or DLL injection required**.
 
