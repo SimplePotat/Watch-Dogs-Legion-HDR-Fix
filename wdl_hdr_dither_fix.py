@@ -1,33 +1,42 @@
 #!/usr/bin/env python3
 """
-Watch Dogs: Legion — DX12 HDR PQ Dither Fix (Standalone Archive Patcher)
+Watch Dogs: Legion — DX12 HDR Fix (PQ Dither + 2.2 Gamma)
 
-Fixes Ubisoft's oversized static screen-space PQ dithering in DX12 HDR mode
-(HDROutputEnable="1") directly in the game's DXIL shaders inside data_win64/patch.dat,
-with no ReShade, RenoDX, or DLL injection required.
+Standalone, zero-dependency Python archive patcher that fixes Ubisoft's two DX12
+HDR shader bugs directly inside data_win64/patch.dat (and patch.fat for grown
+LUT shaders) — no ReShade, RenoDX, or DLL injection required.
 
-Bug details:
-  In DX12 HDRLighting_Apply pixel shaders, Ubisoft applies:
-      SV_Target.rgb = color + (0.03125f - saturate(color) * 0.015625f)
-                              * (GlobalNoiseSampler2D[pixel] - 0.5f);
-  0.03125 (1/32) down to 0.015625 (1/64) in ST.2084 PQ space is 16x-32x larger
-  than a single 10-bit R10G10B10A2_UNORM step (1/1023 ~= 0.0009775), injecting
-  heavy static tiled noise into skies and smooth gradients.
+Fix 1 — Oversized Static PQ Dithering (4,224 HDRLighting_Apply pixel shaders):
+  Ubisoft adds (0.03125f - saturate(color) * 0.015625f) * (noise - 0.5f)
+  directly in ST.2084 PQ space (16x-32x larger than one 10-bit PQ step),
+  injecting heavy static tiled grain into skies and gradients.
+  - 10bit mode (default): patches constants in-place to 1/1024 (+/-0.5 LSB) & ~0
+  - off mode (--dither off): patches both constants in-place to ~0
 
-Fix:
-  Patches the two 36-bit VBR6 float constants in-place inside every affected
-  DXIL shader's CONSTANTS_BLOCK:
-    - 10bit mode (default): 0.03125f -> 1/1024 (0.0009765625f, +/-0.5 LSB 10-bit PQ)
-                            0.015625f -> 2^-123 (~0.0f)
-    - off mode (--dither off): both constants -> 2^-123 (~0.0f)
-  Re-signs every DXBC container using exact DXBC modified MD5 (pure Python, no
-  Windows SDK required) and re-compresses with exact-size LZ4LW so patch.fat is
-  completely untouched and patch.dat keeps its exact original byte size.
+Fix 2 — HDR Gamma / EOTF Mismatch (932 HDR shaders across 4 shader groups):
+  In SDR, color-graded linear LUT outputs and UI textures are encoded with the
+  piecewise sRGB curve and decoded by a 2.2-gamma display. In HDR, the engine
+  skips the sRGB->2.2 toe on the 3D scene/UI LUTs and uses piecewise sRGB EOTF
+  (linear v/12.92 toe + 2.4 power) on HUD/UI and 2.4 on GPU particles, lifting
+  near-black shadows 3x-30x too bright.
+  - 33  CS HDRColorGradingLUTs (3D scene LUT): pure-Python LLVM 3.7 bitcode
+        injection of pow(sRGB_OETF(c), 2.2) before Inverse Reinhard -> PQ
+  - 300 PS FireUiPrimitive 3D LUT (portraits/feeds): same LLVM 3.7 injection
+  - 597 PS FireUiPrimitive + PS Primitive (UI/HUD/overlays): in-place 4-constant
+        patch from piecewise sRGB EOTF to exact pure pow(v, 2.2)
+  - 2   PS GPUParticlesRender: in-place constant patch from 2.4 -> 2.2
+
+All shaders are re-signed with pure-Python DXBC modified MD5 (byte-for-byte
+identical to Microsoft dxil.dll) and re-compressed with Disrupt LZ4LW (sch=3).
+In-place fixes keep exact original entry sizes; grown LUT shaders (~2.5 MB
+total) are appended to patch.dat and linked via the native FAT5 v13 overflow
+tail table in patch.fat. Full SHA-256 verified backup & exact bit-for-bit
+restore are built in.
 
 Requirements:
   - Python 3.8+ (standard library only; zero third-party packages).
-  - Single-Player / Campaign use only. Restore vanilla files before playing Online
-    mode (BattlEye checks archive integrity).
+  - Single-Player / Campaign use only. Restore vanilla files before playing
+    Online mode (BattlEye checks archive integrity).
 """
 
 import argparse
@@ -44,21 +53,69 @@ import time
 from collections import deque
 from concurrent.futures import ProcessPoolExecutor
 
-# --- Constants ---
+# --- Archive & Backup Constants ---
 MAGIC_FAT5 = b"5TAF"
 MAGIC_DX12 = b"\x99\x75\xdc\xac"  # 0xacdc7599 little-endian
-BACKUP_MAGIC = b"WDLBAK02"
+BACKUP_MAGIC_V2 = b"WDLBAK02"     # Legacy v1.0 dither-only backup
+BACKUP_MAGIC_V3 = b"WDLBAK03"     # Unified dither + gamma backup (with FAT5)
 
-# Original buggy PQ dither float constants (IEEE-754 uint32, both 36-bit VBR6 in LLVM 3.7 bitcode)
+# --- PQ Dither Constants (IEEE-754 uint32, 36-bit VBR6 in LLVM 3.7 bitcode) ---
 OLD_F1 = 0x3D000000  # 0.03125f  (1/32)
 OLD_F2 = 0x3C800000  # 0.015625f (1/64)
+F_TINY = 0x02000000  # 2^-123 (~9.4e-38f, normal 36-bit VBR6 float, effectively 0)
+F_DITHER_10BIT = 0x3A800000  # 1/1024 (0.0009765625f, +/-0.5 LSB 10-bit PQ)
 
-# Replacement constants (normal IEEE-754 floats in [0x02000000, 0x3FFFFFFF] -> exact 36-bit VBR6)
 DITHER_MODES = {
-    "10bit": (0x3A800000, 0x02000000),  # 1/1024 (0.0009765625f, +/-0.5 LSB 10-bit PQ), 2^-123 (~0.0f)
-    "off":   (0x02000000, 0x02000000),  # 2^-123 (~0.0f), 2^-123 (~0.0f)
+    "10bit": (F_DITHER_10BIT, F_TINY),
+    "off":   (F_TINY, F_TINY),
 }
-ALL_PATCHED_PAIRS = set(DITHER_MODES.values())
+
+# --- HDR Gamma / EOTF Constants (IEEE-754 uint32) ---
+F_INVR_10001   = 0x3F800347  # 1.0001f (Ubisoft Inverse Reinhard denominator)
+F_LUMA_R       = 0x3E59BE0A  # 0.212639f
+F_LUMA_G       = 0x3F37154B  # 0.715169f
+F_LUMA_B       = 0x3D93D991  # 0.072192f
+
+# Injected constants for exact pow(sRGB_OETF(c), 2.2) in 3D LUT shaders
+F_SRGB_THRESH  = 0x3B4D2E1C  # 0.0031308f
+F_SRGB_SLOPE   = 0x414EB852  # 12.92f
+F_SRGB_INVG    = 0x3ED55555  # 1/2.4f (0.416666657f)
+F_SRGB_SCALE   = 0x3F870A3D  # 1.055f
+F_SRGB_NEG_B   = 0xBD6147AE  # -0.055f
+F_GAMMA_22     = 0x400CCCCD  # 2.2f
+INJ_SRGB22_FLOATS = [
+    F_SRGB_THRESH,
+    F_SRGB_SLOPE,
+    F_SRGB_INVG,
+    F_SRGB_SCALE,
+    F_SRGB_NEG_B,
+    F_GAMMA_22,
+]
+
+# UI / HUD piecewise sRGB EOTF constants -> pure pow(v, 2.2) in-place replacements
+F_SRGB_EOTF_TH = 0x3D25AEE6  # 0.04045f       (36-bit VBR6) -> 2^-123 (36-bit)
+F_SRGB_EOTF_B  = 0x3D6147AE  # 0.055f         (36-bit VBR6) -> 2^-123 (36-bit)
+F_SRGB_EOTF_S  = 0x3F72A76F  # 1/1.055f       (36-bit VBR6) -> 1.0f   (36-bit)
+F_GAMMA_24     = 0x4019999A  # 2.4f           (42-bit VBR6) -> 2.2f   (42-bit)
+F_ONE          = 0x3F800000  # 1.0f           (36-bit VBR6)
+F_INV_1292     = 0x3D9E8391  # 1/12.92f       (0.07739938f, present in UI sRGB EOTF)
+
+UI_EOTF_REPL = {
+    F_SRGB_EOTF_TH: F_TINY,
+    F_SRGB_EOTF_B:  F_TINY,
+    F_SRGB_EOTF_S:  F_ONE,
+    F_GAMMA_24:     F_GAMMA_22,
+}
+UI_EOTF_EXPECTED_BLEN = {
+    F_SRGB_EOTF_TH: 36,
+    F_SRGB_EOTF_B:  36,
+    F_SRGB_EOTF_S:  36,
+    F_GAMMA_24:     42,
+}
+PARTICLE_REPL = {F_GAMMA_24: F_GAMMA_22}
+
+CATEGORIES = ("dither", "gamma_cs", "gamma_ps3d", "gamma_ui", "gamma_part")
+GAMMA_CATEGORIES = ("gamma_cs", "gamma_ps3d", "gamma_ui", "gamma_part")
 
 # Precomputed MD5 tables for DXBC container signing
 _MD5_S = [7, 12, 17, 22] * 4 + [5, 9, 14, 20] * 4 + [4, 11, 16, 23] * 4 + [6, 10, 15, 21] * 4
@@ -220,7 +277,7 @@ class OptionalDxilValidator:
 
 
 # =============================================================================
-# Disrupt FAT5 v13 + LZ4LW (In-Place Decompression & Exact-Size Recompression)
+# Disrupt FAT5 v13 (Main + Overflow Tail Table) & LZ4LW Codec
 # =============================================================================
 
 def read_varint(buf: bytes, pos: int):
@@ -233,6 +290,18 @@ def read_varint(buf: bytes, pos: int):
         if not (b & 0x80):
             return val, pos
         shift += 7
+
+
+def encode_varint(val: int) -> bytes:
+    out = bytearray()
+    while True:
+        b = val & 0x7F
+        val >>= 7
+        if val:
+            out.append(b | 0x80)
+        else:
+            out.append(b)
+            return bytes(out)
 
 
 def is_likely_dx12(head: bytes, sch: int) -> bool:
@@ -415,8 +484,7 @@ def _encode_sequences(src: bytes, seqs) -> bytes:
     return bytes(out)
 
 
-def _run_optimal_dp(src: bytes, cutoff: int, vanilla_matches, exhaustive: bool = False):
-    n = cutoff
+def _compute_dp_table(src: bytes, n: int, vanilla_matches, exhaustive: bool = False):
     best_ml = [0] * n
     best_off = [0] * n
 
@@ -611,17 +679,26 @@ def _run_optimal_dp(src: bytes, cutoff: int, vanilla_matches, exhaustive: bool =
                 M[nxt] = nc
                 parent[nxt] = (best_a, p, off, ml)
 
-    if M[n] >= INF:
-        return INF, None
+    return M, parent
 
+
+def _reconstruct_seqs(parent, cutoff: int):
     seqs = []
-    cur = n
+    cur = cutoff
     while cur > 0:
         a, p, off, ml = parent[cur]
         seqs.append([a, p - a, off, ml])
         cur = a
     seqs.reverse()
-    return M[n], seqs
+    return seqs
+
+
+def _run_optimal_dp(src: bytes, cutoff: int, vanilla_matches, exhaustive: bool = False):
+    INF = 10**9
+    M, parent = _compute_dp_table(src, cutoff, vanilla_matches, exhaustive=exhaustive)
+    if M[cutoff] >= INF:
+        return INF, None
+    return M[cutoff], _reconstruct_seqs(parent, cutoff)
 
 
 def compress_prefix_exact_size(src: bytes, cutoff: int, target_len: int, vanilla_matches):
@@ -664,8 +741,154 @@ def compress_prefix_exact_size(src: bytes, cutoff: int, target_len: int, vanilla
     return _encode_sequences(src, seqs), "ok"
 
 
+def compress_lz4lw_appended(src: bytes):
+    """
+    Compress an arbitrary buffer `src` into a valid SIMD-safe Disrupt LZ4LW (sch=3)
+    in-place stream using a single DP pass. Falls back to uncompressed (sch=0)
+    only if `src` is incompressible.
+    """
+    n = len(src)
+    if n < 64:
+        return src, 0
+    max_cutoff = n - 16
+    INF = 10**9
+    M, parent = _compute_dp_table(src, max_cutoff, [], exhaustive=False)
+    min_cutoff = max(16, n - 512)
+    for cutoff in range(max_cutoff, min_cutoff - 1, -1):
+        if M[cutoff] >= INF:
+            continue
+        tail_lits = n - cutoff
+        seqs_full = _reconstruct_seqs(parent, cutoff) + [[cutoff, tail_lits, 0, 0]]
+        body = _encode_sequences(src, seqs_full)
+        if len(body) >= n - 20:
+            continue
+        in_p = n - len(body)
+        out_p = 0
+        v_needed = None
+        for _, llen, _, mlen in seqs_full:
+            s_in = _seq_encoded_size(llen, mlen)
+            s_out = llen + mlen
+            # Maintain >=16-byte gap before AND after every Phase-1 sequence for 16-byte SIMD wildcopies
+            if mlen == 0 or (in_p - out_p) < 16 or ((in_p + s_in) - (out_p + s_out)) < 16:
+                v_needed = n - out_p
+                break
+            in_p += s_in
+            out_p += s_out
+        if v_needed is None or v_needed >= n:
+            continue
+        raw = encode_varint(v_needed) + body
+        dec_rt, info_rt = dec_lz4lw_inplace(raw, n)
+        if dec_rt == src and info_rt["p1_min_gap"] >= 16 and info_rt["p1_stop_out"] == n - v_needed:
+            return raw, 3
+    return src, 0
+
+
+def parse_fat_bytes(data: bytes, fat_label: str = "patch.fat"):
+    """
+    Parse Disrupt FAT5 v13 archive table, resolving BOTH main entries and
+    28-byte overflow tail entries (u2 == u3 == 0xFFFFFFFF -> tail_idx = u4).
+    Returns list of (idx, off, csz, usz, sch, in_tail, tail_idx, nh) sorted by off.
+    """
+    if data[:4] != MAGIC_FAT5:
+        raise RuntimeError(f"Unsupported FAT header in {fat_label}: {data[:4]!r}")
+    ver = struct.unpack_from("<I", data, 4)[0]
+    if ver != 13:
+        raise RuntimeError(f"Unsupported FAT5 version {ver} in {fat_label} (expected 13)")
+    count = struct.unpack_from("<I", data, 24)[0]
+    tail_off = 28 + count * 20
+    if tail_off + 4 > len(data):
+        raise RuntimeError(f"Truncated FAT5 table in {fat_label}")
+    ntail = struct.unpack_from("<I", data, tail_off)[0]
+    tail_base = tail_off + 4
+    if tail_base + ntail * 28 > len(data):
+        raise RuntimeError(f"Truncated FAT5 overflow tail table in {fat_label}")
+
+    entries = []
+    for i in range(count):
+        u0, u1, u2, u3, u4 = struct.unpack_from("<5I", data, 28 + i * 20)
+        nh = (u1 << 32) | u0
+        if u2 == 0xFFFFFFFF and u3 == 0xFFFFFFFF:
+            ti = u4
+            if ti >= ntail:
+                raise RuntimeError(f"Out-of-range FAT5 tail index {ti} >= {ntail} at main idx={i}")
+            t_nh, t_csz, t_usz, t_off, t_sch = struct.unpack_from("<QIIQI", data, tail_base + ti * 28)
+            if t_nh != nh:
+                raise RuntimeError(f"FAT5 main/tail NameHash mismatch at idx={i} tail={ti}")
+            entries.append((i, t_off, t_csz, t_usz, t_sch, True, ti, nh))
+        else:
+            off = (u3 << 2) | (u2 >> 30)
+            csz = u2 & 0x3FFFFFFF
+            usz = u4 >> 2
+            sch = u4 & 3
+            if off == 0x3FFFFFFFF:
+                continue
+            entries.append((i, off, csz, usz, sch, False, -1, nh))
+    entries.sort(key=lambda e: e[1])
+    return entries
+
+
+def parse_fat_entries(fat_path: str):
+    with open(fat_path, "rb") as f:
+        return parse_fat_bytes(f.read(), fat_path)
+
+
+def build_updated_fat(fat_bytes: bytes, appended_updates) -> bytes:
+    """
+    Update FAT5 v13 bytes so each entry in `appended_updates` points to its newly
+    appended offset/sizes in patch.dat via the native 28-byte overflow tail table.
+    `appended_updates`: iterable of (idx, nh, new_csz, new_usz, new_off64, new_sch, was_in_tail, old_tail_idx).
+    """
+    count = struct.unpack_from("<I", fat_bytes, 24)[0]
+    tail_off = 28 + count * 20
+    old_ntail = struct.unpack_from("<I", fat_bytes, tail_off)[0]
+    tail_base = tail_off + 4
+    old_tail_end = tail_base + old_ntail * 28
+    trailing = fat_bytes[old_tail_end:]
+
+    main_buf = bytearray(fat_bytes[:tail_off])
+    tail_buf = bytearray(fat_bytes[tail_base:old_tail_end])
+    ntail = old_ntail
+
+    for idx, nh, new_csz, new_usz, new_off64, new_sch, was_in_tail, old_ti in appended_updates:
+        u0, u1 = struct.unpack_from("<II", main_buf, 28 + idx * 20)
+        assert ((u1 << 32) | u0) == nh, f"FAT NameHash mismatch at idx={idx}"
+        packed_tail = struct.pack("<QIIQI", nh, new_csz, new_usz, new_off64, new_sch)
+        if was_in_tail:
+            assert 0 <= old_ti < ntail
+            tail_buf[old_ti * 28:(old_ti + 1) * 28] = packed_tail
+        else:
+            new_ti = ntail
+            ntail += 1
+            tail_buf.extend(packed_tail)
+            struct.pack_into("<5I", main_buf, 28 + idx * 20, u0, u1, 0xFFFFFFFF, 0xFFFFFFFF, new_ti)
+
+    new_fat = bytes(main_buf) + struct.pack("<I", ntail) + bytes(tail_buf) + trailing
+
+    # Immediate in-memory round-trip verification of the updated FAT5 structure
+    parsed = {e[0]: e for e in parse_fat_bytes(new_fat, "<updated_fat>")}
+    for idx, nh, new_csz, new_usz, new_off64, new_sch, _, _ in appended_updates:
+        e = parsed[idx]
+        assert e[1] == new_off64 and e[2] == new_csz and e[3] == new_usz and e[4] == new_sch and e[7] == nh
+    return new_fat
+
+
+def rebuild_dx12_wrapper(dec: bytes, new_dxbc: bytes) -> bytes:
+    """Update the 14-word 0xacdc7599 DX12 shader wrapper header when DXBC grows."""
+    w = list(struct.unpack_from("<14I", dec, 0))
+    if w[0] != 0xACDC7599 or w[1] != 1 or w[2] != 56:
+        raise RuntimeError(f"Unexpected DX12 wrapper header: {w[:4]}")
+    old_bs = w[3]
+    if 56 + old_bs > len(dec) or w[4] != 56 + old_bs or w[12] + w[13] != len(dec):
+        raise RuntimeError(f"Unexpected DX12 wrapper section offsets: {w}")
+    delta = len(new_dxbc) - old_bs
+    w[3] += delta
+    for k in (4, 6, 8, 10, 12):
+        w[k] += delta
+    return struct.pack("<14I", *w) + new_dxbc + dec[56 + old_bs:]
+
+
 # =============================================================================
-# LLVM 3.7 DXIL Bitcode Parser & In-Place 36-bit VBR6 Float Patcher
+# LLVM 3.7 DXIL Bitcode Parser, In-Place Patcher & Pure-Python IR Injector
 # =============================================================================
 
 class _BitReader:
@@ -706,6 +929,118 @@ class _BitReader:
             self.bitpos += 32 - rem
 
 
+class _BitWriter:
+    def __init__(self):
+        self.buf = bytearray()
+        self.cur = 0
+        self.nbits = 0
+
+    def write(self, val: int, width: int) -> None:
+        v = val & ((1 << width) - 1)
+        self.cur |= v << self.nbits
+        self.nbits += width
+        while self.nbits >= 8:
+            self.buf.append(self.cur & 0xFF)
+            self.cur >>= 8
+            self.nbits -= 8
+
+    def write_vbr(self, val: int, width: int) -> None:
+        assert val >= 0
+        mask = (1 << (width - 1)) - 1
+        high = 1 << (width - 1)
+        while True:
+            chunk = val & mask
+            val >>= (width - 1)
+            if val:
+                self.write(chunk | high, width)
+            else:
+                self.write(chunk, width)
+                break
+
+    def align32(self) -> None:
+        rem = (len(self.buf) * 8 + self.nbits) & 31
+        if rem:
+            self.write(0, 32 - rem)
+
+    def finish(self) -> bytes:
+        assert self.nbits == 0
+        return bytes(self.buf)
+
+
+def _write_unabbrev(bw: _BitWriter, aw: int, code: int, ops) -> None:
+    bw.write(3, aw)
+    bw.write_vbr(code, 6)
+    bw.write_vbr(len(ops), 6)
+    for o in ops:
+        bw.write_vbr(o, 6)
+
+
+def _decode_svbr(u: int) -> int:
+    return (u >> 1) if (u & 1) == 0 else -(u >> 1)
+
+
+def _encode_svbr(v: int) -> int:
+    return (v << 1) if v >= 0 else ((-v) << 1) | 1
+
+
+def _decode_char6(c: int) -> str:
+    if 0 <= c <= 25:
+        return chr(ord("a") + c)
+    if 26 <= c <= 51:
+        return chr(ord("A") + c - 26)
+    if 52 <= c <= 61:
+        return chr(ord("0") + c - 52)
+    if c == 62:
+        return "."
+    if c == 63:
+        return "_"
+    return "?"
+
+
+def _read_abbrev_op(br: _BitReader, op_type: int, op_arg):
+    if op_type == 1:
+        return br.read(op_arg)
+    if op_type == 2:
+        return br.read_vbr(op_arg)
+    if op_type == 3:
+        arr_len = br.read_vbr(6)
+        return [_read_abbrev_op(br, *op_arg) for _ in range(arr_len)]
+    if op_type == 4:
+        return br.read(6)
+    if op_type == 5:
+        blen = br.read_vbr(6)
+        br.align32()
+        br.bitpos += blen * 8
+        br.align32()
+        return blen
+    return op_arg
+
+
+def _define_abbrev(br: _BitReader, target_list) -> None:
+    num_ops = br.read_vbr(5)
+    ops = []
+    i = 0
+    while i < num_ops:
+        if br.read(1):
+            ops.append((0, br.read_vbr(8)))
+        else:
+            enc = br.read(3)
+            if enc in (1, 2):
+                ops.append((enc, br.read_vbr(5)))
+            elif enc == 3:
+                i += 1
+                if br.read(1):
+                    elem = (0, br.read_vbr(8))
+                else:
+                    enc2 = br.read(3)
+                    elem = (enc2, br.read_vbr(5)) if enc2 in (1, 2) else (enc2, 0)
+                ops.append((3, elem))
+            else:
+                ops.append((enc, 0))
+        i += 1
+    target_list.append(ops)
+
+
 def extract_dxil_bitcode(dxbc: bytes):
     if dxbc[:4] != b"DXBC":
         return None, None
@@ -721,6 +1056,18 @@ def extract_dxil_bitcode(dxbc: bytes):
     return None, None
 
 
+def get_dxbc_stage(dxbc: bytes) -> str:
+    if dxbc[:4] != b"DXBC":
+        return "?"
+    chunk_count = struct.unpack_from("<I", dxbc, 28)[0]
+    for i in range(chunk_count):
+        off = struct.unpack_from("<I", dxbc, 32 + 4 * i)[0]
+        if dxbc[off:off + 4] in (b"DXIL", b"ILDB"):
+            prog_type = (struct.unpack_from("<I", dxbc, off + 8)[0] >> 16) & 0xFFFF
+            return {0: "PS", 1: "VS", 2: "GS", 3: "HS", 4: "DS", 5: "CS"}.get(prog_type, "?")
+    return "?"
+
+
 def find_float_records(bc: bytes):
     """Return list of (float_u32, bit_offset, bit_len) for CST_CODE_FLOAT records in CONSTANTS_BLOCK."""
     if bc[:4] != b"BC\xc0\xde":
@@ -732,48 +1079,6 @@ def find_float_records(bc: bytes):
     cur_abbrev_width = 2
     cur_abbrevs = []
     recs = []
-
-    def read_abbrev_op(op_type, op_arg):
-        if op_type == 1:
-            return br.read(op_arg)
-        if op_type == 2:
-            return br.read_vbr(op_arg)
-        if op_type == 3:
-            arr_len = br.read_vbr(6)
-            return [read_abbrev_op(*op_arg) for _ in range(arr_len)]
-        if op_type == 4:
-            return br.read(6)
-        if op_type == 5:
-            blen = br.read_vbr(6)
-            br.align32()
-            br.bitpos += blen * 8
-            br.align32()
-            return blen
-        return op_arg
-
-    def define_abbrev(target_list):
-        num_ops = br.read_vbr(5)
-        ops = []
-        i = 0
-        while i < num_ops:
-            if br.read(1):
-                ops.append((0, br.read_vbr(8)))
-            else:
-                enc = br.read(3)
-                if enc in (1, 2):
-                    ops.append((enc, br.read_vbr(5)))
-                elif enc == 3:
-                    i += 1
-                    if br.read(1):
-                        elem = (0, br.read_vbr(8))
-                    else:
-                        enc2 = br.read(3)
-                        elem = (enc2, br.read_vbr(5)) if enc2 in (1, 2) else (enc2, 0)
-                    ops.append((3, elem))
-                else:
-                    ops.append((enc, 0))
-            i += 1
-        target_list.append(ops)
 
     blockinfo_target = None
     while br.bitpos < br.nbits:
@@ -799,9 +1104,9 @@ def find_float_records(bc: bytes):
             cur_abbrevs = list(abbrevs_by_block.get(block_id, []))
         elif abbrev_id == 2:
             if cur_block == 0 and blockinfo_target is not None:
-                define_abbrev(abbrevs_by_block.setdefault(blockinfo_target, []))
+                _define_abbrev(br, abbrevs_by_block.setdefault(blockinfo_target, []))
             else:
-                define_abbrev(cur_abbrevs)
+                _define_abbrev(br, cur_abbrevs)
         elif abbrev_id == 3:
             code = br.read_vbr(6)
             num_ops = br.read_vbr(6)
@@ -825,7 +1130,7 @@ def find_float_records(bc: bytes):
             spans = []
             for ot, oa in ops_def:
                 bs = br.bitpos
-                v = read_abbrev_op(ot, oa)
+                v = _read_abbrev_op(br, ot, oa)
                 be = br.bitpos
                 vals.append(v)
                 spans.append((bs, be - bs))
@@ -851,6 +1156,23 @@ def encode_vbr6(val: int):
     return out, total
 
 
+def encode_vbr6_exact(val: int, bitlen: int) -> int:
+    """Encode `val` into an exact `bitlen`-bit VBR6 sequence (multiple of 6 bits)."""
+    bits, natural_len = encode_vbr6(val)
+    if natural_len > bitlen or (bitlen % 6) != 0:
+        raise ValueError(f"Value 0x{val:08x} needs {natural_len} VBR6 bits, cannot fit in {bitlen}")
+    if natural_len == bitlen:
+        return bits
+    nchunks = bitlen // 6
+    out = 0
+    for k in range(nchunks):
+        ch = (val >> (5 * k)) & 0x1F
+        if k < nchunks - 1:
+            ch |= 0x20
+        out |= ch << (6 * k)
+    return out
+
+
 def patch_bits_inplace(buf: bytearray, bitpos: int, bitlen: int, new_bits: int) -> None:
     byte_idx = bitpos >> 3
     bit_off = bitpos & 7
@@ -861,47 +1183,542 @@ def patch_bits_inplace(buf: bytearray, bitpos: int, bitlen: int, new_bits: int) 
     buf[byte_idx:byte_idx + need_bytes] = cur.to_bytes(need_bytes, "little")
 
 
+def inject_srgb_to_22_in_dxbc(dxbc: bytes):
+    """
+    Pure-Python LLVM 3.7 DXIL bitcode transform:
+    Injects `c = pow(sRGB_OETF(c), 2.2)` for each RGB channel directly before
+    Ubisoft's Inverse Reinhard luma Dot3 -> (1.0001 - c) stage.
+    Returns (new_dxbc_bytes, info_str) or (None, error_reason).
+    """
+    bc, _ = extract_dxil_bitcode(dxbc)
+    if bc is None or bc[:4] != b"BC\xc0\xde":
+        return None, "no_bc"
+
+    br = _BitReader(bc, 32)
+    abbrevs_by_block = {}
+    stack = []
+    cur_block = None
+    cur_aw = 2
+    cur_abbrevs = []
+
+    types = []
+    void_ty_id = None
+    float_ty_id = None
+    i32_ty_id = None
+    func_type_ids = []
+    mod_consts = []
+    symtab = {}
+
+    mod_len_word_bit = None
+    func_enter_bit = None
+    func_end_bit = None
+    func_aw = None
+
+    func_consts = []
+    func_insts = []
+    in_func = False
+    func_count_seen = 0
+    extra_subblocks_in_func = []
+
+    while br.bitpos < br.nbits:
+        rec_start = br.bitpos
+        aid = br.read(cur_aw)
+        if aid == 0:
+            br.align32()
+            if cur_block == 12:
+                func_end_bit = br.bitpos
+                in_func = False
+            if not stack:
+                break
+            cur_block, cur_aw, cur_abbrevs = stack.pop()
+        elif aid == 1:
+            bid = br.read_vbr(8)
+            naw = br.read_vbr(4)
+            br.align32()
+            len_bit = br.bitpos
+            _ = br.read(32)
+            if bid == 8:
+                mod_len_word_bit = len_bit
+            elif bid == 12:
+                func_count_seen += 1
+                if func_count_seen > 1:
+                    return None, "multi_func"
+                func_enter_bit = rec_start
+                func_aw = naw
+                in_func = True
+            elif in_func and bid != 11:
+                extra_subblocks_in_func.append(bid)
+            stack.append((cur_block, cur_aw, cur_abbrevs))
+            cur_block, cur_aw = bid, naw
+            cur_abbrevs = list(abbrevs_by_block.get(bid, []))
+            if bid == 0:
+                bt = None
+                while True:
+                    sub = br.read(cur_aw)
+                    if sub == 0:
+                        br.align32()
+                        cur_block, cur_aw, cur_abbrevs = stack.pop()
+                        break
+                    elif sub == 2:
+                        _define_abbrev(br, abbrevs_by_block.setdefault(bt, []))
+                    elif sub == 3:
+                        c = br.read_vbr(6)
+                        no = br.read_vbr(6)
+                        os_ = [br.read_vbr(6) for _ in range(no)]
+                        if c == 1 and os_:
+                            bt = os_[0]
+        elif aid == 2:
+            _define_abbrev(br, cur_abbrevs)
+        else:
+            if aid == 3:
+                code = br.read_vbr(6)
+                no = br.read_vbr(6)
+                ops = [br.read_vbr(6) for _ in range(no)]
+            else:
+                vals = [_read_abbrev_op(br, ot, oa) for ot, oa in cur_abbrevs[aid - 4]]
+                code, ops = vals[0], vals[1:]
+
+            if cur_block == 17:
+                # TYPE_BLOCK: NUMENTRY (1) and STRUCT_NAME (19) do NOT allocate a type ID
+                if code not in (1, 19):
+                    tid = len(types)
+                    types.append((code, ops))
+                    if code == 2:
+                        void_ty_id = tid
+                    elif code == 3:
+                        float_ty_id = tid
+                    elif code == 7 and ops and ops[0] == 32:
+                        i32_ty_id = tid
+            elif cur_block == 8:
+                if code in (7, 9):  # GLOBALVAR / ALIAS
+                    func_type_ids.append(None)
+                elif code == 8:  # FUNCTION
+                    func_type_ids.append(ops[0])
+            elif cur_block == 11 and not in_func:
+                mod_consts.append((code, ops))
+            elif cur_block == 14 and not in_func:
+                if code == 1 and len(ops) >= 2:
+                    vid = ops[0]
+                    name_arr = ops[1] if isinstance(ops[1], list) else ops[1:]
+                    if aid != 3:
+                        s = "".join(_decode_char6(c) for c in name_arr)
+                    else:
+                        s = "".join(chr(c) for c in name_arr)
+                    symtab[s] = vid
+            elif cur_block == 11 and in_func:
+                func_consts.append((code, ops))
+            elif cur_block == 12 and in_func:
+                func_insts.append((code, ops))
+
+    if extra_subblocks_in_func:
+        return None, f"extra_subblocks:{extra_subblocks_in_func}"
+    if func_enter_bit is None or func_end_bit is None or float_ty_id is None:
+        return None, "missing_func_or_float_ty"
+    if len(bc) * 8 - func_end_bit > 64:
+        return None, f"trailing_after_func:{len(bc) * 8 - func_end_bit}bits"
+
+    void_fn_vids = set()
+    for fvid, ftid in enumerate(func_type_ids):
+        if ftid is not None and ftid < len(types):
+            tc, tops = types[ftid]
+            if tc == 21 and len(tops) >= 2:
+                retty = tops[1][0] if isinstance(tops[1], list) else tops[1]
+                if retty == void_ty_id:
+                    void_fn_vids.add(fvid)
+            elif tc == 9 and len(tops) >= 3:
+                retty = tops[2][0] if isinstance(tops[2], list) else tops[2]
+                if retty == void_ty_id:
+                    void_fn_vids.add(fvid)
+
+    unary_fn_vid = symtab.get("dx.op.unary.f32")
+    dot3_fn_vid = symtab.get("dx.op.dot3.f32")
+    if unary_fn_vid is None or dot3_fn_vid is None:
+        return None, "missing_dxop_syms"
+
+    vid = len(func_type_ids)
+    int_const_val = {}
+    float_const_val = {}
+    cur_ty = None
+    for code, ops in mod_consts:
+        if code == 1:
+            cur_ty = ops[0]
+        else:
+            if code == 4 and cur_ty == i32_ty_id:
+                int_const_val[vid] = _decode_svbr(ops[0])
+            elif code == 6 and cur_ty == float_ty_id:
+                float_const_val[vid] = ops[0]
+            vid += 1
+    cur_ty = None
+    for code, ops in func_consts:
+        if code == 1:
+            cur_ty = ops[0]
+        else:
+            if code == 4 and cur_ty == i32_ty_id:
+                int_const_val[vid] = _decode_svbr(ops[0])
+            elif code == 6 and cur_ty == float_ty_id:
+                float_const_val[vid] = ops[0]
+            vid += 1
+    first_inst_vid = vid
+
+    log_op_vid = next((v for v, val in int_const_val.items() if val == 23), None)
+    exp_op_vid = next((v for v, val in int_const_val.items() if val == 21), None)
+    if log_op_vid is None or exp_op_vid is None:
+        return None, f"missing_i32_ops:{log_op_vid},{exp_op_vid}"
+
+    fvals = set(float_const_val.values())
+    if F_GAMMA_22 in fvals and F_SRGB_SLOPE in fvals and F_SRGB_THRESH in fvals:
+        return None, "already_patched"
+
+    SUPPORTED_CODES = {1, 2, 3, 10, 11, 12, 15, 16, 26, 28, 29, 34}
+    inst_vids = []
+    cur_vid = first_inst_vid
+    unary_fnty_id = None
+    for code, ops in func_insts:
+        if code not in SUPPORTED_CODES:
+            return None, f"unsupported_opcode:{code}"
+        produces = True
+        if code in (1, 10, 11, 12, 15):
+            produces = False
+        elif code == 34:
+            has_fnty = bool(ops[1] & (1 << 15))
+            fn_pos = 3 if has_fnty else 2
+            fn_vid = cur_vid - ops[fn_pos]
+            if fn_vid in void_fn_vids:
+                produces = False
+            if fn_vid == unary_fn_vid and has_fnty:
+                unary_fnty_id = ops[2]
+        inst_vids.append((cur_vid, produces))
+        if produces:
+            cur_vid += 1
+
+    if unary_fnty_id is None:
+        return None, "no_unary_fnty"
+
+    # Anchor: `dot3(satR, satG, satB, 0.212639, 0.715169, 0.072192)` right before `1.0001 - x`
+    target_dot3_idx = None
+    sat_vids = None
+    for idx_i, (code, ops) in enumerate(func_insts):
+        if code != 34:
+            continue
+        ivid, _ = inst_vids[idx_i]
+        has_fnty = bool(ops[1] & (1 << 15))
+        fn_pos = 3 if has_fnty else 2
+        if ivid - ops[fn_pos] != dot3_fn_vid:
+            continue
+        args = [ivid - o for o in ops[fn_pos + 1:]]
+        if len(args) != 7:
+            continue
+        if (
+            float_const_val.get(args[4]) == F_LUMA_R
+            and float_const_val.get(args[5]) == F_LUMA_G
+            and float_const_val.get(args[6]) == F_LUMA_B
+        ):
+            has_invr_next = False
+            for j in range(idx_i + 1, min(len(func_insts), idx_i + 10)):
+                cj, oj = func_insts[j]
+                jvid, _ = inst_vids[j]
+                if cj == 2 and float_const_val.get(jvid - oj[0]) == F_INVR_10001:
+                    has_invr_next = True
+                    break
+            if has_invr_next:
+                target_dot3_idx = idx_i
+                sat_vids = (args[1], args[2], args[3])
+                break
+
+    if target_dot3_idx is None:
+        return None, "no_invr_dot3_found"
+
+    insert_before_idx = target_dot3_idx
+    insert_vid = inst_vids[insert_before_idx][0]
+    if not all(sv < insert_vid for sv in sat_vids):
+        return None, "sat_vids_not_before_dot3"
+
+    K_const = len(INJ_SRGB22_FLOATS)
+    new_const_vids = {fv: first_inst_vid + k for k, fv in enumerate(INJ_SRGB22_FLOATS)}
+    need_settype_float = cur_ty != float_ty_id
+
+    N_ins = 33
+    base_ins_vid = insert_vid + K_const
+    ins_records = []
+    out_vids = []
+    v_cursor = base_ins_vid
+    for old_sv in sat_vids:
+        x_v = old_sv + K_const
+        # 1. le = fcmp fast ole x, 0.0031308
+        v_le = v_cursor; v_cursor += 1
+        ins_records.append((v_le, 28, [v_le - x_v, v_le - new_const_vids[F_SRGB_THRESH], 5, 31]))
+        # 2. lin = fmul fast x, 12.92
+        v_lin = v_cursor; v_cursor += 1
+        ins_records.append((v_lin, 2, [v_lin - x_v, v_lin - new_const_vids[F_SRGB_SLOPE], 2, 31]))
+        # 3. lg = call unary(23 [Log], x)
+        v_lg = v_cursor; v_cursor += 1
+        ins_records.append((v_lg, 34, [0, 32768, unary_fnty_id, v_lg - unary_fn_vid, v_lg - log_op_vid, v_lg - x_v]))
+        # 4. lgp = fmul fast lg, 1/2.4
+        v_lgp = v_cursor; v_cursor += 1
+        ins_records.append((v_lgp, 2, [v_lgp - v_lg, v_lgp - new_const_vids[F_SRGB_INVG], 2, 31]))
+        # 5. pw = call unary(21 [Exp], lgp)
+        v_pw = v_cursor; v_cursor += 1
+        ins_records.append((v_pw, 34, [0, 32768, unary_fnty_id, v_pw - unary_fn_vid, v_pw - exp_op_vid, v_pw - v_lgp]))
+        # 6. hi1 = fmul fast pw, 1.055
+        v_hi1 = v_cursor; v_cursor += 1
+        ins_records.append((v_hi1, 2, [v_hi1 - v_pw, v_hi1 - new_const_vids[F_SRGB_SCALE], 2, 31]))
+        # 7. hi = fadd fast hi1, -0.055
+        v_hi = v_cursor; v_cursor += 1
+        ins_records.append((v_hi, 2, [v_hi - v_hi1, v_hi - new_const_vids[F_SRGB_NEG_B], 0, 31]))
+        # 8. srgb = select le, lin, hi
+        v_srgb = v_cursor; v_cursor += 1
+        ins_records.append((v_srgb, 29, [v_srgb - v_lin, v_srgb - v_hi, v_srgb - v_le]))
+        # 9. lg2 = call unary(23 [Log], srgb)
+        v_lg2 = v_cursor; v_cursor += 1
+        ins_records.append((v_lg2, 34, [0, 32768, unary_fnty_id, v_lg2 - unary_fn_vid, v_lg2 - log_op_vid, v_lg2 - v_srgb]))
+        # 10. lg2p = fmul fast lg2, 2.2
+        v_lg2p = v_cursor; v_cursor += 1
+        ins_records.append((v_lg2p, 2, [v_lg2p - v_lg2, v_lg2p - new_const_vids[F_GAMMA_22], 2, 31]))
+        # 11. out = call unary(21 [Exp], lg2p)
+        v_out = v_cursor; v_cursor += 1
+        ins_records.append((v_out, 34, [0, 32768, unary_fnty_id, v_out - unary_fn_vid, v_out - exp_op_vid, v_out - v_lg2p]))
+        out_vids.append(v_out)
+
+    assert v_cursor == base_ins_vid + N_ins
+    sat_remap = {sat_vids[0]: out_vids[0], sat_vids[1]: out_vids[1], sat_vids[2]: out_vids[2]}
+
+    def map_old_vid(old_v: int, is_after_insert: bool) -> int:
+        if old_v < first_inst_vid:
+            return old_v
+        if is_after_insert and old_v in sat_remap:
+            return sat_remap[old_v]
+        if old_v < insert_vid:
+            return old_v + K_const
+        return old_v + K_const + N_ins
+
+    def remap_inst(old_cur_vid: int, new_cur_vid: int, code: int, ops, is_after: bool):
+        def r(rel_op: int) -> int:
+            old_t = old_cur_vid - rel_op
+            new_t = map_old_vid(old_t, is_after)
+            res = new_cur_vid - new_t
+            assert res > 0, f"non-positive rel vid: code={code} old={old_cur_vid}->{old_t} new={new_cur_vid}->{new_t}"
+            return res
+
+        if code == 2:
+            return [r(ops[0]), r(ops[1])] + ops[2:]
+        if code == 3:
+            return [r(ops[0]), ops[1], ops[2]]
+        if code == 10:
+            return [r(ops[0])] if ops else []
+        if code == 11:
+            return ops if len(ops) == 1 else [ops[0], ops[1], r(ops[2])]
+        if code == 12:
+            res = [ops[0], r(ops[1]), ops[2]]
+            for k in range(3, len(ops), 2):
+                res.append(ops[k])
+                res.append(ops[k + 1])
+            return res
+        if code == 15:
+            return []
+        if code == 16:
+            res = [ops[0]]
+            for k in range(1, len(ops), 2):
+                old_t = old_cur_vid - _decode_svbr(ops[k])
+                new_t = map_old_vid(old_t, is_after)
+                res.append(_encode_svbr(new_cur_vid - new_t))
+                res.append(ops[k + 1])
+            return res
+        if code == 26:
+            return [r(ops[0])] + ops[1:]
+        if code == 28:
+            return [r(ops[0]), r(ops[1])] + ops[2:]
+        if code == 29:
+            return [r(ops[0]), r(ops[1]), r(ops[2])]
+        if code == 34:
+            has_fnty = bool(ops[1] & (1 << 15))
+            fn_pos = 3 if has_fnty else 2
+            return list(ops[:fn_pos]) + [r(o) for o in ops[fn_pos:]]
+        raise RuntimeError(f"Unhandled LLVM opcode {code}")
+
+    # Copy exact module bitcode prefix up to FUNCTION_BLOCK start
+    bw = _BitWriter()
+    full_bytes = func_enter_bit >> 3
+    rem_bits = func_enter_bit & 7
+    bw.buf.extend(bc[:full_bytes])
+    if rem_bits:
+        bw.write(bc[full_bytes] & ((1 << rem_bits) - 1), rem_bits)
+
+    mod_aw = 3
+    bw.write(1, mod_aw)
+    bw.write_vbr(12, 8)
+    bw.write_vbr(func_aw, 4)
+    bw.align32()
+    new_func_len_byte_off = len(bw.buf)
+    bw.write(0, 32)
+    func_body_start_byte = len(bw.buf)
+
+    assert func_insts[0][0] == 1
+    _write_unabbrev(bw, func_aw, 1, func_insts[0][1])
+
+    # Function-local CONSTANTS_BLOCK with 6 appended float constants
+    bw.write(1, func_aw)
+    bw.write_vbr(11, 8)
+    bw.write_vbr(4, 4)
+    bw.align32()
+    const_len_byte_off = len(bw.buf)
+    bw.write(0, 32)
+    const_body_start_byte = len(bw.buf)
+    for c, ops in func_consts:
+        _write_unabbrev(bw, 4, c, ops)
+    if need_settype_float:
+        _write_unabbrev(bw, 4, 1, [float_ty_id])
+    for fv in INJ_SRGB22_FLOATS:
+        _write_unabbrev(bw, 4, 6, [fv])
+    bw.write(0, 4)
+    bw.align32()
+    struct.pack_into("<I", bw.buf, const_len_byte_off, (len(bw.buf) - const_body_start_byte) // 4)
+
+    for idx_i in range(1, len(func_insts)):
+        if idx_i == insert_before_idx:
+            for _, ic, iops in ins_records:
+                _write_unabbrev(bw, func_aw, ic, iops)
+        code, ops = func_insts[idx_i]
+        old_ivid, _ = inst_vids[idx_i]
+        is_after = idx_i >= insert_before_idx
+        new_ivid = old_ivid + K_const + (N_ins if is_after else 0)
+        new_ops = remap_inst(old_ivid, new_ivid, code, ops, is_after)
+        _write_unabbrev(bw, func_aw, code, new_ops)
+
+    bw.write(0, func_aw)
+    bw.align32()
+    struct.pack_into("<I", bw.buf, new_func_len_byte_off, (len(bw.buf) - func_body_start_byte) // 4)
+
+    bw.write(0, mod_aw)
+    bw.align32()
+    new_bc = bytearray(bw.finish())
+
+    assert (mod_len_word_bit & 31) == 0
+    mod_len_byte_off = mod_len_word_bit >> 3
+    struct.pack_into("<I", new_bc, mod_len_byte_off, (len(new_bc) - (mod_len_byte_off + 4)) // 4)
+    new_bc_bytes = bytes(new_bc)
+
+    # Rebuild DXBC container with updated DXIL chunk + container signature
+    cc = struct.unpack_from("<I", dxbc, 28)[0]
+    offs = [struct.unpack_from("<I", dxbc, 32 + 4 * i)[0] for i in range(cc)]
+    chunks = []
+    for off in offs:
+        tag = dxbc[off:off + 4]
+        sz = struct.unpack_from("<I", dxbc, off + 4)[0]
+        body = dxbc[off + 8:off + 8 + sz]
+        if tag in (b"DXIL", b"ILDB"):
+            ver, _, dmagic, dver, bcoff, _ = struct.unpack_from("<6I", body, 0)
+            assert bcoff == 16
+            new_body_len = 24 + len(new_bc_bytes)
+            assert new_body_len % 4 == 0
+            new_hdr = struct.pack("<6I", ver, new_body_len // 4, dmagic, dver, 16, len(new_bc_bytes))
+            body = new_hdr + new_bc_bytes
+        chunks.append((tag, body))
+
+    hdr_sz = 32 + 4 * len(chunks)
+    new_offs = []
+    cur = hdr_sz
+    for _, body in chunks:
+        new_offs.append(cur)
+        cur += 8 + len(body)
+    out = bytearray(cur)
+    out[0:4] = b"DXBC"
+    struct.pack_into("<III", out, 20, 1, cur, len(chunks))
+    for i, o in enumerate(new_offs):
+        struct.pack_into("<I", out, 32 + 4 * i, o)
+    for (tag, body), o in zip(chunks, new_offs):
+        out[o:o + 4] = tag
+        struct.pack_into("<I", out, o + 4, len(body))
+        out[o + 8:o + 8 + len(body)] = body
+    sign_dxbc_inplace(out)
+    return bytes(out), f"ok delta_dxbc=+{len(out) - len(dxbc)}B"
+
+
 # =============================================================================
-# Archive Scanning & Parallel Patch Workers
+# Archive Scanning & Parallel Patch / Verify Workers
 # =============================================================================
 
-def parse_fat_entries(fat_path: str):
-    with open(fat_path, "rb") as f:
-        data = f.read()
-    if data[:4] != MAGIC_FAT5:
-        raise RuntimeError(f"Unsupported FAT header in {fat_path}: {data[:4]!r}")
-    ver = struct.unpack_from("<I", data, 4)[0]
-    if ver != 13:
-        raise RuntimeError(f"Unsupported FAT5 version {ver} in {fat_path} (expected 13)")
-    count = struct.unpack_from("<I", data, 24)[0]
-    entries = []
-    for i in range(count):
-        u0, u1, u2, u3, u4 = struct.unpack_from("<5I", data, 28 + i * 20)
-        off = (u3 << 2) | (u2 >> 30)
-        csz = u2 & 0x3FFFFFFF
-        usz = u4 >> 2
-        sch = u4 & 3
-        if off == 0x3FFFFFFFF:
-            continue
-        entries.append((i, off, csz, usz, sch))
-    entries.sort(key=lambda e: e[1])
-    return entries
+def _classify_shader(dec: bytes, dxbc: bytes, recs):
+    """
+    Classify a DX12 shader into (category, state) where state is 'unpatched' or 'patched',
+    or return (None, None) if not a target shader.
+    """
+    fvals = {r[0] for r in recs}
+
+    # 1. HDRLighting_Apply PQ dither shaders
+    if b"GlobalNoiseSampler2D" in dec:
+        r1 = [r for r in recs if r[0] == OLD_F1]
+        r2 = [r for r in recs if r[0] == OLD_F2]
+        if len(r1) == 1 and len(r2) == 1 and r1[0][2] == 36 and r2[0][2] == 36:
+            return "dither", "unpatched"
+        if OLD_F1 not in fvals and OLD_F2 not in fvals and F_TINY in fvals:
+            cnt_tiny = sum(1 for r in recs if r[0] == F_TINY)
+            if F_DITHER_10BIT in fvals or cnt_tiny >= 2:
+                return "dither", "patched"
+
+    if b"HDROutput" not in dec:
+        return None, None
+
+    stage = get_dxbc_stage(dxbc)
+
+    # 2. CS HDRColorGradingLUTs (3D Scene LUT: 33 active HDR LUT builders)
+    if stage == "CS" and b"HDRColorGradingLUTs" in dec and F_INVR_10001 in fvals:
+        if F_SRGB_SLOPE not in fvals:
+            return "gamma_cs", "unpatched"
+        if F_SRGB_SLOPE in fvals and F_SRGB_THRESH in fvals and F_GAMMA_22 in fvals:
+            return "gamma_cs", "patched"
+        return None, None
+
+    # 3. PS FireUiPrimitive 3D LUT (300 shaders: portraits, CCTV/drone feeds, menu previews)
+    if stage == "PS" and b"FireUiPrimitive" in dec and F_INVR_10001 in fvals and F_INV_1292 not in fvals:
+        if F_SRGB_SLOPE not in fvals and F_SRGB_EOTF_TH not in fvals:
+            return "gamma_ps3d", "unpatched"
+        if F_SRGB_SLOPE in fvals and F_SRGB_THRESH in fvals and F_GAMMA_22 in fvals:
+            return "gamma_ps3d", "patched"
+        return None, None
+
+    # 4. PS FireUiPrimitive + PS Primitive UI / HUD / Overlays (597 shaders: sRGB EOTF -> pure 2.2)
+    if stage == "PS" and F_INV_1292 in fvals:
+        ok_unpatched = True
+        for fv, exp_blen in UI_EOTF_EXPECTED_BLEN.items():
+            matches = [r for r in recs if r[0] == fv]
+            if len(matches) != 1 or matches[0][2] != exp_blen:
+                ok_unpatched = False
+                break
+        if ok_unpatched:
+            return "gamma_ui", "unpatched"
+        if (
+            F_SRGB_EOTF_TH not in fvals
+            and F_SRGB_EOTF_B not in fvals
+            and F_GAMMA_24 not in fvals
+            and F_GAMMA_22 in fvals
+            and sum(1 for r in recs if r[0] == F_TINY) >= 2
+        ):
+            return "gamma_ui", "patched"
+        return None, None
+
+    # 5. PS GPUParticlesRender (2 shaders: 2.4 -> 2.2)
+    if stage == "PS" and b"GPUParticlesRender" in dec and F_SRGB_SLOPE in fvals:
+        r24 = [r for r in recs if r[0] == F_GAMMA_24]
+        if len(r24) == 1 and r24[0][2] == 42:
+            return "gamma_part", "unpatched"
+        if F_GAMMA_24 not in fvals and F_GAMMA_22 in fvals:
+            return "gamma_part", "patched"
+
+    return None, None
 
 
 def _worker_scan_chunk(args):
     dat_path, dat_sz, chunk = args
-    unpatched = []
-    patched = []
+    unpatched = {c: [] for c in CATEGORIES}
+    patched = {c: [] for c in CATEGORIES}
     dx12_count = 0
     with open(dat_path, "rb") as f:
-        for idx, off, csz, usz, sch in chunk:
-            if csz < 64 or usz < 64 or off + csz > dat_sz:
-                continue
-            if sch not in (0, 3):
+        for entry in chunk:
+            idx, off, csz, usz, sch, in_tail, tail_idx, nh = entry
+            if csz < 64 or usz < 64 or off + csz > dat_sz or sch not in (0, 3):
                 continue
             f.seek(off)
-            head = f.read(24)
-            if not is_likely_dx12(head, sch):
+            if not is_likely_dx12(f.read(24), sch):
                 continue
             f.seek(off)
             raw = f.read(csz)
@@ -914,11 +1731,9 @@ def _worker_scan_chunk(args):
             if len(dec) < 64 or dec[:4] != MAGIC_DX12:
                 continue
             dx12_count += 1
-            # Fast prefilter: 100% of HDRLighting_Apply PQ dither shaders reference GlobalNoiseSampler2D
-            if b"GlobalNoiseSampler2D" not in dec:
+            if b"GlobalNoiseSampler2D" not in dec and b"HDROutput" not in dec:
                 continue
-            bo = struct.unpack_from("<I", dec, 8)[0]
-            bs = struct.unpack_from("<I", dec, 12)[0]
+            bo, bs = struct.unpack_from("<II", dec, 8)
             if bo + bs > len(dec) or bs < 64:
                 continue
             dxbc = dec[bo:bo + bs]
@@ -929,16 +1744,12 @@ def _worker_scan_chunk(args):
                 recs = find_float_records(bc)
             except Exception:
                 continue
-            r_old1 = [r for r in recs if r[0] == OLD_F1]
-            r_old2 = [r for r in recs if r[0] == OLD_F2]
-            if len(r_old1) == 1 and len(r_old2) == 1 and r_old1[0][2] == 36 and r_old2[0][2] == 36:
-                unpatched.append((idx, off, csz, usz, sch))
-                continue
-            fvals = {r[0] for r in recs}
-            if any((f1 in fvals and f2 in fvals) for f1, f2 in ALL_PATCHED_PAIRS):
-                # Distinguish patched HDR shaders from anything else by checking 0x02000000 (2^-123)
-                if 0x02000000 in fvals:
-                    patched.append((idx, off, csz, usz, sch))
+            cat, state = _classify_shader(dec, dxbc, recs)
+            if cat is not None:
+                if state == "unpatched":
+                    unpatched[cat].append(entry)
+                else:
+                    patched[cat].append(entry)
     return dx12_count, unpatched, patched
 
 
@@ -950,28 +1761,45 @@ def scan_archive(data_dir: str, archive_name: str, workers: int):
     chunk_sz = max(1, (len(entries) + workers - 1) // workers)
     tasks = [(dat_path, dat_sz, entries[k:k + chunk_sz]) for k in range(0, len(entries), chunk_sz)]
     dx12_tot = 0
-    unpatched = []
-    patched = []
+    unpatched = {c: [] for c in CATEGORIES}
+    patched = {c: [] for c in CATEGORIES}
     with ProcessPoolExecutor(max_workers=workers) as ex:
         for dc, u, p in ex.map(_worker_scan_chunk, tasks):
             dx12_tot += dc
-            unpatched.extend(u)
-            patched.extend(p)
-    unpatched.sort(key=lambda e: e[1])
-    patched.sort(key=lambda e: e[1])
+            for c in CATEGORIES:
+                unpatched[c].extend(u[c])
+                patched[c].extend(p[c])
+    for c in CATEGORIES:
+        unpatched[c].sort(key=lambda e: e[1])
+        patched[c].sort(key=lambda e: e[1])
     return dx12_tot, unpatched, patched
 
 
-def _worker_patch_chunk(args):
-    dat_path, chunk, new_f1, new_f2, sdk_paths = args
-    validator = OptionalDxilValidator(*sdk_paths) if sdk_paths else None
-    v1_bits, v1_len = encode_vbr6(new_f1)
-    v2_bits, v2_len = encode_vbr6(new_f2)
-    assert v1_len == 36 and v2_len == 36
+def _patch_inplace_constants(dxbc: bytes, repl_map: dict, expected_blens: dict) -> bytes:
+    bc, bc_start = extract_dxil_bitcode(dxbc)
+    if bc is None:
+        raise RuntimeError("Missing DXIL bitcode chunk")
+    recs = find_float_records(bc)
+    bc_mut = bytearray(bc)
+    for fv, new_fv in repl_map.items():
+        matches = [r for r in recs if r[0] == fv]
+        exp_blen = expected_blens[fv]
+        if len(matches) != 1 or matches[0][2] != exp_blen:
+            raise RuntimeError(f"Unexpected constant 0x{fv:08x} layout: {matches}")
+        new_bits = encode_vbr6_exact(new_fv, exp_blen)
+        patch_bits_inplace(bc_mut, matches[0][1], exp_blen, new_bits)
+    dxbc_mut = bytearray(dxbc)
+    dxbc_mut[bc_start:bc_start + len(bc_mut)] = bc_mut
+    return sign_dxbc_inplace(dxbc_mut)
 
+
+def _worker_patch_chunk(args):
+    dat_path, items, dither_pair, sdk_paths = args
+    validator = OptionalDxilValidator(*sdk_paths) if sdk_paths else None
     results = []
     with open(dat_path, "rb") as f:
-        for idx, off, csz, usz, sch in chunk:
+        for cat, entry in items:
+            idx, off, csz, usz, sch, in_tail, tail_idx, nh = entry
             f.seek(off)
             raw = f.read(csz)
             if sch == 0:
@@ -984,93 +1812,131 @@ def _worker_patch_chunk(args):
             else:
                 raise RuntimeError(f"Unsupported compression scheme {sch} at idx={idx}")
 
-            bo = struct.unpack_from("<I", dec, 8)[0]
-            bs = struct.unpack_from("<I", dec, 12)[0]
-            dxbc = bytearray(dec[bo:bo + bs])
-            if compute_dxbc_hash(bytes(dxbc)) != bytes(dxbc[4:20]):
+            bo, bs = struct.unpack_from("<II", dec, 8)
+            dxbc = dec[bo:bo + bs]
+            if compute_dxbc_hash(dxbc) != dxbc[4:20]:
                 raise RuntimeError(f"Vanilla DXBC hash verification failed at idx={idx}")
 
-            bc, bc_start = extract_dxil_bitcode(bytes(dxbc))
-            recs = find_float_records(bc)
-            r1 = [r for r in recs if r[0] == OLD_F1]
-            r2 = [r for r in recs if r[0] == OLD_F2]
-            if len(r1) != 1 or len(r2) != 1 or r1[0][2] != 36 or r2[0][2] != 36:
-                raise RuntimeError(f"Unexpected float constant layout at idx={idx}")
-
-            bc_mut = bytearray(bc)
-            patch_bits_inplace(bc_mut, r1[0][1], 36, v1_bits)
-            patch_bits_inplace(bc_mut, r2[0][1], 36, v2_bits)
-            dxbc[bc_start:bc_start + len(bc_mut)] = bc_mut
-            signed_dxbc = sign_dxbc_inplace(dxbc)
+            if cat == "dither":
+                new_f1, new_f2 = dither_pair
+                signed_dxbc = _patch_inplace_constants(
+                    dxbc,
+                    {OLD_F1: new_f1, OLD_F2: new_f2},
+                    {OLD_F1: 36, OLD_F2: 36},
+                )
+                grows = False
+            elif cat == "gamma_ui":
+                signed_dxbc = _patch_inplace_constants(dxbc, UI_EOTF_REPL, UI_EOTF_EXPECTED_BLEN)
+                grows = False
+            elif cat == "gamma_part":
+                signed_dxbc = _patch_inplace_constants(dxbc, PARTICLE_REPL, {F_GAMMA_24: 42})
+                grows = False
+            elif cat in ("gamma_cs", "gamma_ps3d"):
+                signed_dxbc, msg = inject_srgb_to_22_in_dxbc(dxbc)
+                if signed_dxbc is None:
+                    raise RuntimeError(f"LLVM 3.7 bitcode gamma injection failed at idx={idx} ({cat}): {msg}")
+                grows = True
+            else:
+                raise RuntimeError(f"Unknown patch category: {cat}")
 
             if validator is not None:
                 st = validator.validate_readonly(signed_dxbc)
                 if st != 0:
-                    raise RuntimeError(f"dxil.dll validation failed at idx={idx}: 0x{st & 0xffffffff:08x}")
+                    raise RuntimeError(f"dxil.dll validation failed at idx={idx} ({cat}): 0x{st & 0xFFFFFFFF:08x}")
 
-            dec_patched = dec[:bo] + signed_dxbc + dec[bo + bs:]
-            assert len(dec_patched) == usz
-
-            if sch == 0:
-                new_raw = dec_patched + raw[usz:]
+            if not grows:
+                dec_patched = dec[:bo] + signed_dxbc + dec[bo + bs:]
+                assert len(dec_patched) == usz
+                inplace_raw = None
+                if sch == 0:
+                    inplace_raw = dec_patched + raw[usz:]
+                else:
+                    mod_positions = {k for k in range(usz) if dec[k] != dec_patched[k]}
+                    p2_overlap = any(
+                        any(ms <= mp < me for mp in mod_positions)
+                        for ms, me in info["p2_match_ranges"]
+                    )
+                    if not p2_overlap:
+                        vlen = info["varint_len"]
+                        p1o = info["p1_stop_out"]
+                        p1i = info["p1_stop_in"]
+                        vm = extract_vanilla_p1_matches(raw, vlen, p1i)
+                        new_prefix, _ = compress_prefix_exact_size(dec_patched, p1o, p1i - vlen, vm)
+                        if new_prefix is not None:
+                            cand = raw[:vlen] + new_prefix + raw[p1i:]
+                            if len(cand) == csz:
+                                rt_dec, rt_info = dec_lz4lw_inplace(cand, usz)
+                                if rt_dec == dec_patched and rt_info["p1_stop_out"] == p1o and rt_info["p1_min_gap"] >= 16:
+                                    inplace_raw = cand
+                if inplace_raw is not None:
+                    results.append((
+                        "inplace", cat, idx, off, csz, usz, sch, in_tail, tail_idx, nh,
+                        hashlib.sha256(raw).digest(),
+                        hashlib.sha256(inplace_raw).digest(),
+                        raw, inplace_raw,
+                    ))
+                else:
+                    # Seamless fallback to append if an in-place shader cannot fit in old_csz
+                    app_raw, app_sch = compress_lz4lw_appended(dec_patched)
+                    results.append((
+                        "append", cat, idx, off, len(app_raw), usz, app_sch, in_tail, tail_idx, nh,
+                        hashlib.sha256(raw).digest(),
+                        hashlib.sha256(app_raw).digest(),
+                        b"", app_raw,
+                    ))
             else:
-                mod_positions = {k for k in range(usz) if dec[k] != dec_patched[k]}
-                for ms, me in info["p2_match_ranges"]:
-                    if any(ms <= mp < me for mp in mod_positions):
-                        raise RuntimeError(f"Phase-2 tail back-reference overlaps patched bytes at idx={idx}")
-                vlen = info["varint_len"]
-                p1_stop_out = info["p1_stop_out"]
-                p1_stop_in = info["p1_stop_in"]
-                old_prefix_len = p1_stop_in - vlen
-                vanilla_matches = extract_vanilla_p1_matches(raw, vlen, p1_stop_in)
-                new_prefix, msg = compress_prefix_exact_size(
-                    dec_patched, p1_stop_out, old_prefix_len, vanilla_matches
-                )
-                if new_prefix is None:
-                    raise RuntimeError(f"Exact-size LZ4LW compression failed at idx={idx}: {msg}")
-                new_raw = raw[:vlen] + new_prefix + raw[p1_stop_in:]
-                if len(new_raw) != csz:
-                    raise RuntimeError(f"Compressed size mismatch at idx={idx}: {len(new_raw)} != {csz}")
-
-                rt_dec, rt_info = dec_lz4lw_inplace(new_raw, usz)
-                if rt_dec != dec_patched or rt_info["p1_stop_out"] != p1_stop_out or rt_info["p1_min_gap"] < 16:
-                    raise RuntimeError(f"Round-trip LZ4LW verification failed at idx={idx}")
-
-            orig_h = hashlib.sha256(raw).digest()
-            pat_h = hashlib.sha256(new_raw).digest()
-            results.append((idx, off, csz, usz, sch, orig_h, pat_h, raw, new_raw))
+                dec_patched = rebuild_dx12_wrapper(dec, signed_dxbc)
+                new_usz = len(dec_patched)
+                app_raw, app_sch = compress_lz4lw_appended(dec_patched)
+                results.append((
+                    "append", cat, idx, off, len(app_raw), new_usz, app_sch, in_tail, tail_idx, nh,
+                    hashlib.sha256(raw).digest(),
+                    hashlib.sha256(app_raw).digest(),
+                    b"", app_raw,
+                ))
     return results
 
 
 def _worker_verify_disk_chunk(args):
-    dat_path, chunk, expected_f1, expected_f2, sdk_paths = args
+    dat_path, chunk, dither_pair, sdk_paths = args
     validator = OptionalDxilValidator(*sdk_paths) if sdk_paths else None
     ok = 0
     with open(dat_path, "rb") as f:
-        for idx, off, csz, usz, sch, pat_h in chunk:
+        for cat, idx, off, csz, usz, sch, pat_h in chunk:
             f.seek(off)
             raw = f.read(csz)
             if hashlib.sha256(raw).digest() != pat_h:
-                raise RuntimeError(f"Disk SHA-256 mismatch at idx={idx}")
+                raise RuntimeError(f"Disk SHA-256 mismatch at idx={idx} ({cat})")
             if sch == 0:
                 dec = raw[:usz]
             else:
                 dec, info = dec_lz4lw_inplace(raw, usz)
                 if dec is None or info["p1_stop_out"] != usz - info["v"] or info["p1_min_gap"] < 16:
-                    raise RuntimeError(f"Disk LZ4LW decode check failed at idx={idx}")
-            bo = struct.unpack_from("<I", dec, 8)[0]
-            bs = struct.unpack_from("<I", dec, 12)[0]
+                    raise RuntimeError(f"Disk LZ4LW decode check failed at idx={idx} ({cat})")
+            bo, bs = struct.unpack_from("<II", dec, 8)
             dxbc = dec[bo:bo + bs]
             if compute_dxbc_hash(dxbc) != dxbc[4:20]:
-                raise RuntimeError(f"Disk DXBC hash check failed at idx={idx}")
+                raise RuntimeError(f"Disk DXBC hash check failed at idx={idx} ({cat})")
             if validator is not None:
                 st = validator.validate_readonly(dxbc)
                 if st != 0:
-                    raise RuntimeError(f"Disk dxil.dll validation failed at idx={idx}: 0x{st & 0xffffffff:08x}")
+                    raise RuntimeError(f"Disk dxil.dll validation failed at idx={idx} ({cat}): 0x{st & 0xFFFFFFFF:08x}")
             bc, _ = extract_dxil_bitcode(dxbc)
-            fvals = {r[0] for r in find_float_records(bc)}
-            if OLD_F1 in fvals or OLD_F2 in fvals or expected_f1 not in fvals or expected_f2 not in fvals:
-                raise RuntimeError(f"Disk DXIL constants mismatch at idx={idx}")
+            recs = find_float_records(bc)
+            fvals = {r[0] for r in recs}
+            if cat == "dither":
+                ef1, ef2 = dither_pair
+                if OLD_F1 in fvals or OLD_F2 in fvals or ef1 not in fvals or ef2 not in fvals:
+                    raise RuntimeError(f"Disk dither constants mismatch at idx={idx}")
+            elif cat in ("gamma_cs", "gamma_ps3d"):
+                if not all(fv in fvals for fv in INJ_SRGB22_FLOATS):
+                    raise RuntimeError(f"Disk injected gamma constants missing at idx={idx} ({cat})")
+            elif cat == "gamma_ui":
+                if F_SRGB_EOTF_TH in fvals or F_SRGB_EOTF_B in fvals or F_GAMMA_24 in fvals or F_GAMMA_22 not in fvals:
+                    raise RuntimeError(f"Disk UI gamma constants mismatch at idx={idx}")
+            elif cat == "gamma_part":
+                if F_GAMMA_24 in fvals or F_GAMMA_22 not in fvals:
+                    raise RuntimeError(f"Disk particle gamma constant mismatch at idx={idx}")
             ok += 1
     return ok
 
@@ -1138,7 +2004,6 @@ def detect_game_dir() -> str:
             ):
                 candidates.append(os.path.join(drive + os.sep, rel))
     else:
-        # Steam / Proton common locations on Linux
         home = os.path.expanduser("~")
         candidates.extend([
             os.path.join(home, ".local", "share", "Steam", "steamapps", "common", "Watch Dogs Legion"),
@@ -1199,138 +2064,304 @@ def default_backup_path() -> str:
     return os.path.join(script_dir, "wdl_hdr_dither_backup.bin")
 
 
+def _fmt_cat_status(unp: int, pat: int) -> str:
+    if unp == 0 and pat > 0:
+        return f"PATCHED ({pat})"
+    if unp > 0 and pat == 0:
+        return f"VANILLA ({unp} unpatched)"
+    if unp > 0 and pat > 0:
+        return f"PARTIAL ({pat} patched, {unp} unpatched)"
+    return "none found"
+
+
 def cmd_status(game_dir: str, workers: int) -> None:
     data_dir = os.path.join(game_dir, "data_win64")
     t0 = time.time()
     print(f"Scanning {os.path.join(data_dir, 'patch.dat')} ...")
-    dx12_tot, unpatched, patched = scan_archive(data_dir, "patch", workers)
+    dx12_tot, unp, pat = scan_archive(data_dir, "patch", workers)
     print(f"Done in {time.time() - t0:.1f}s (DX12 shaders scanned: {dx12_tot})")
-    print(f"  Unpatched HDR PQ dither shaders : {len(unpatched)}")
-    print(f"  Patched   HDR PQ dither shaders : {len(patched)}")
-    if len(unpatched) == 0 and len(patched) > 0:
-        print("Status: PATCHED")
-    elif len(unpatched) > 0 and len(patched) == 0:
-        print("Status: VANILLA (unpatched)")
-    elif len(unpatched) > 0 and len(patched) > 0:
-        print("Status: PARTIALLY PATCHED")
+    print("\n  HDR PQ Dither Fix:")
+    print(f"    HDRLighting_Apply (PS)      : {_fmt_cat_status(len(unp['dither']), len(pat['dither']))}")
+    print("\n  HDR 2.2 Gamma Fix:")
+    print(f"    Scene 3D LUT (CS)           : {_fmt_cat_status(len(unp['gamma_cs']), len(pat['gamma_cs']))}")
+    print(f"    UI 3D LUT (FireUiPrimitive) : {_fmt_cat_status(len(unp['gamma_ps3d']), len(pat['gamma_ps3d']))}")
+    print(f"    UI / HUD / Overlays (PS)    : {_fmt_cat_status(len(unp['gamma_ui']), len(pat['gamma_ui']))}")
+    print(f"    GPU Particles (PS)          : {_fmt_cat_status(len(unp['gamma_part']), len(pat['gamma_part']))}")
+
+    d_pat = len(unp["dither"]) == 0 and len(pat["dither"]) > 0
+    g_unp = sum(len(unp[c]) for c in GAMMA_CATEGORIES)
+    g_pat_n = sum(len(pat[c]) for c in GAMMA_CATEGORIES)
+    g_pat = g_unp == 0 and g_pat_n > 0
+
+    if d_pat and g_pat:
+        overall = "FULLY PATCHED (PQ Dither + 2.2 Gamma)"
+    elif d_pat and g_pat_n == 0:
+        overall = "DITHER PATCHED ONLY (Gamma is vanilla)"
+    elif not d_pat and g_pat:
+        overall = "GAMMA PATCHED ONLY (Dither is vanilla)"
+    elif len(pat["dither"]) == 0 and g_pat_n == 0:
+        overall = "VANILLA (unpatched)"
     else:
-        print("Status: No matching HDR PQ dither shaders found in patch.dat.")
+        overall = "PARTIALLY PATCHED"
+    print(f"\nOverall status: {overall}")
 
 
-def cmd_patch(game_dir: str, dither_mode: str, backup_path: str, keep_cache: bool, dry_run: bool, workers: int) -> None:
+def cmd_patch(
+    game_dir: str,
+    dither_mode: str,
+    gamma_mode: str,
+    backup_path: str,
+    keep_cache: bool,
+    dry_run: bool,
+    workers: int,
+) -> None:
+    if dither_mode == "keep" and gamma_mode == "keep":
+        raise RuntimeError("Nothing selected to patch (both --dither keep and --gamma keep were specified).")
+
     check_game_not_running()
     data_dir = os.path.join(game_dir, "data_win64")
     dat_path = os.path.join(data_dir, "patch.dat")
     fat_path = os.path.join(data_dir, "patch.fat")
-    new_f1, new_f2 = DITHER_MODES[dither_mode]
+    dither_pair = DITHER_MODES.get(dither_mode)
 
     sdk_paths = find_windows_sdk_dxil()
     if sdk_paths:
-        print(f"Windows SDK dxil.dll detected: extra read-only DXIL validation enabled.")
+        print("Windows SDK dxil.dll detected: extra read-only DXIL validation enabled.")
     else:
         print("Using built-in pure-Python DXBC MD5 signing (no Windows SDK required).")
 
     t0 = time.time()
-    print(f"\n[1/4] Scanning {dat_path} for HDRLighting_Apply PQ dither shaders...")
-    dx12_tot, targets, already_patched = scan_archive(data_dir, "patch", workers)
-    print(f"      Scanned {dx12_tot} DX12 shaders in {time.time() - t0:.1f}s: "
-          f"{len(targets)} unpatched, {len(already_patched)} already patched.")
+    print(f"\n[1/4] Scanning {dat_path} for target DX12 HDR shaders...")
+    dx12_tot, unp, pat = scan_archive(data_dir, "patch", workers)
+    print(f"      Scanned {dx12_tot} DX12 shaders in {time.time() - t0:.1f}s:")
+    print(f"        PQ Dither    : {len(unp['dither'])} unpatched, {len(pat['dither'])} patched")
+    print(
+        f"        HDR Gamma    : "
+        f"{len(unp['gamma_cs'])} CS LUT, {len(unp['gamma_ps3d'])} PS 3D-LUT, "
+        f"{len(unp['gamma_ui'])} UI/HUD, {len(unp['gamma_part'])} Particles unpatched "
+        f"({sum(len(pat[c]) for c in GAMMA_CATEGORIES)} already patched)"
+    )
 
-    if not targets:
-        if already_patched:
-            print(f"\nYour game is already patched ({len(already_patched)} patched shaders detected). Nothing to do.")
+    work_items = []
+    if dither_mode != "keep":
+        for e in unp["dither"]:
+            work_items.append(("dither", e))
+    if gamma_mode != "keep":
+        for c in GAMMA_CATEGORIES:
+            for e in unp[c]:
+                work_items.append((c, e))
+
+    if not work_items:
+        already = (len(pat["dither"]) if dither_mode != "keep" else 0) + (
+            sum(len(pat[c]) for c in GAMMA_CATEGORIES) if gamma_mode != "keep" else 0
+        )
+        if already:
+            print(f"\nAll selected fixes are already applied ({already} patched shaders detected). Nothing to do.")
         else:
-            print("\nNo unpatched HDRLighting_Apply PQ dither shaders were found in patch.dat.")
+            print("\nNo matching unpatched HDR shaders were found in patch.dat.")
         return
 
     if not dry_run and os.path.exists(backup_path):
         raise RuntimeError(
             f"Backup file already exists at:\n  {backup_path}\n"
-            "Refusing to overwrite an existing vanilla backup. Use 'restore' first or pass --backup <new_path>."
+            "Refusing to overwrite an existing vanilla backup. To switch options or add new fixes cleanly,\n"
+            "run 'restore' first and then 'patch' again (or pass --backup <new_path>)."
         )
 
-    print(f"\n[2/4] Patching ({dither_mode}), signing, and exact-size LZ4LW re-compressing {len(targets)} shaders in memory...")
+    plan_desc = []
+    if dither_mode != "keep":
+        plan_desc.append(f"dither={dither_mode}")
+    if gamma_mode != "keep":
+        plan_desc.append(f"gamma={gamma_mode}")
+    print(f"\n[2/4] Building, signing, and LZ4LW compressing {len(work_items)} shaders ({', '.join(plan_desc)})...")
     t1 = time.time()
-    chunk_sz = max(1, (len(targets) + workers - 1) // workers)
-    tasks = [(dat_path, targets[k:k + chunk_sz], new_f1, new_f2, sdk_paths) for k in range(0, len(targets), chunk_sz)]
-    all_res = []
+    work_items.sort(key=lambda it: it[1][1])
+    chunk_sz = max(1, (len(work_items) + workers - 1) // workers)
+    tasks = [
+        (dat_path, work_items[k:k + chunk_sz], dither_pair, sdk_paths)
+        for k in range(0, len(work_items), chunk_sz)
+    ]
+    inplace_res = []
+    append_res = []
     with ProcessPoolExecutor(max_workers=workers) as ex:
         for res in ex.map(_worker_patch_chunk, tasks):
-            all_res.extend(res)
-    all_res.sort(key=lambda r: r[1])
-    assert len(all_res) == len(targets)
-    for k in range(len(all_res) - 1):
-        assert all_res[k][1] + all_res[k][2] <= all_res[k + 1][1], "Overlapping DAT spans detected!"
-    print(f"      All {len(all_res)}/{len(targets)} shaders built, signed, and round-trip verified in {time.time() - t1:.1f}s.")
+            for item in res:
+                if item[0] == "inplace":
+                    inplace_res.append(item)
+                else:
+                    append_res.append(item)
+    inplace_res.sort(key=lambda r: r[3])  # sort by off
+    append_res.sort(key=lambda r: r[2])   # sort by idx
+    assert len(inplace_res) + len(append_res) == len(work_items)
+    for k in range(len(inplace_res) - 1):
+        assert inplace_res[k][3] + inplace_res[k][4] <= inplace_res[k + 1][3], "Overlapping in-place DAT spans!"
+    app_bytes = sum(r[4] for r in append_res)
+    print(
+        f"      Built & verified {len(work_items)}/{len(work_items)} shaders in {time.time() - t1:.1f}s "
+        f"({len(inplace_res)} in-place, {len(append_res)} appended [{app_bytes / (1024 * 1024):.2f} MB])."
+    )
 
     if dry_run:
-        print("\nDRY-RUN SUCCESS: All checks passed. No files were modified.")
+        # Also validate FAT5 update logic in memory during dry-run!
+        if append_res:
+            orig_fat = open(fat_path, "rb").read()
+            cur_off = os.path.getsize(dat_path)
+            sim_updates = []
+            for r in append_res:
+                _, _, idx, _, new_csz, new_usz, new_sch, in_tail, tail_idx, nh, _, _, _, _ = r
+                sim_updates.append((idx, nh, new_csz, new_usz, cur_off, new_sch, in_tail, tail_idx))
+                cur_off += new_csz
+            _ = build_updated_fat(orig_fat, sim_updates)
+        print("\nDRY-RUN SUCCESS: All shader, LZ4LW, DXBC, and FAT5 checks passed. No files were modified.")
         return
 
-    dat_sz = os.path.getsize(dat_path)
-    fat_sha = hashlib.sha256(open(fat_path, "rb").read()).digest()
+    orig_dat_sz = os.path.getsize(dat_path)
+    orig_fat_bytes = open(fat_path, "rb").read()
+    orig_fat_sha = hashlib.sha256(orig_fat_bytes).digest()
+
+    # Plan appended offsets and updated patch.fat in memory before touching disk
+    fat_modified = len(append_res) > 0
+    append_plan = []
+    cur_off = orig_dat_sz
+    for r in append_res:
+        _, cat, idx, _, new_csz, new_usz, new_sch, in_tail, tail_idx, nh, _, pat_h, _, app_raw = r
+        append_plan.append((cat, idx, cur_off, new_csz, new_usz, new_sch, in_tail, tail_idx, nh, pat_h, app_raw))
+        cur_off += new_csz
+    patched_dat_sz = cur_off
+
+    if fat_modified:
+        fat_updates = [
+            (idx, nh, new_csz, new_usz, new_off, new_sch, in_tail, tail_idx)
+            for _, idx, new_off, new_csz, new_usz, new_sch, in_tail, tail_idx, nh, _, _ in append_plan
+        ]
+        new_fat_bytes = build_updated_fat(orig_fat_bytes, fat_updates)
+        patched_fat_sha = hashlib.sha256(new_fat_bytes).digest()
+    else:
+        new_fat_bytes = None
+        patched_fat_sha = orig_fat_sha
 
     # Check write access before creating backup so PermissionError is reported immediately
     try:
         with open(dat_path, "r+b"):
             pass
+        if fat_modified:
+            with open(fat_path, "r+b"):
+                pass
     except PermissionError:
         raise PermissionError(
-            f"Permission denied writing to:\n  {dat_path}\n"
+            f"Permission denied writing to:\n  {data_dir}\n"
             "Please right-click Command Prompt / PowerShell -> 'Run as administrator' and re-run this script."
         )
 
-    print(f"\n[3/4] Writing & verifying compact vanilla backup -> {backup_path} ...")
+    print(f"\n[3/4] Writing & verifying vanilla backup -> {backup_path} ...")
     os.makedirs(os.path.dirname(os.path.abspath(backup_path)), exist_ok=True)
+    stored_fat = orig_fat_bytes if fat_modified else b""
+    bak_flags = 1 if fat_modified else 0
+    hdr_struct = struct.Struct("<8sIQQII32s32s")
+    rec_struct = struct.Struct("<IQIII32s32s")
+
     with open(backup_path, "wb") as bf:
-        bf.write(struct.pack("<8sIQ32s", BACKUP_MAGIC, len(all_res), dat_sz, fat_sha))
-        for idx, off, csz, usz, sch, orig_h, pat_h, orig_raw, _ in all_res:
-            bf.write(struct.pack("<IQIII32s32s", idx, off, csz, usz, sch, orig_h, pat_h))
+        bf.write(hdr_struct.pack(
+            BACKUP_MAGIC_V3,
+            len(inplace_res),
+            orig_dat_sz,
+            patched_dat_sz,
+            len(stored_fat),
+            bak_flags,
+            orig_fat_sha,
+            patched_fat_sha,
+        ))
+        if stored_fat:
+            bf.write(stored_fat)
+        for r in inplace_res:
+            _, _, idx, off, csz, usz, sch, _, _, _, orig_h, pat_h, orig_raw, _ = r
+            bf.write(rec_struct.pack(idx, off, csz, usz, sch, orig_h, pat_h))
             bf.write(orig_raw)
         bf.flush()
         os.fsync(bf.fileno())
 
-    # Verify backup file integrity before writing a single byte to patch.dat
+    # Verify backup file integrity before writing a single byte to game archives
     with open(backup_path, "rb") as bf:
-        magic, cnt, b_dsz, b_fsha = struct.unpack("<8sIQ32s", bf.read(52))
-        assert magic == BACKUP_MAGIC and cnt == len(all_res) and b_dsz == dat_sz and b_fsha == fat_sha
-        for idx, off, csz, usz, sch, orig_h, pat_h, _, _ in all_res:
-            meta = struct.unpack("<IQIII32s32s", bf.read(88))
+        hdr = hdr_struct.unpack(bf.read(hdr_struct.size))
+        assert hdr == (
+            BACKUP_MAGIC_V3, len(inplace_res), orig_dat_sz, patched_dat_sz,
+            len(stored_fat), bak_flags, orig_fat_sha, patched_fat_sha,
+        )
+        if stored_fat:
+            assert hashlib.sha256(bf.read(len(stored_fat))).digest() == orig_fat_sha
+        for r in inplace_res:
+            _, _, idx, off, csz, usz, sch, _, _, _, orig_h, pat_h, _, _ = r
+            meta = rec_struct.unpack(bf.read(rec_struct.size))
             assert meta == (idx, off, csz, usz, sch, orig_h, pat_h)
-            b_raw = bf.read(csz)
-            assert hashlib.sha256(b_raw).digest() == orig_h
+            assert hashlib.sha256(bf.read(csz)).digest() == orig_h
 
     bak_mb = os.path.getsize(backup_path) / (1024 * 1024)
-    print(f"      Backup verified ({bak_mb:.2f} MB). Writing {len(all_res)} patched entries in-place...")
+    print(f"      Backup verified ({bak_mb:.2f} MB). Applying changes to game archives...")
 
     with open(dat_path, "r+b") as f:
-        for idx, off, csz, usz, sch, orig_h, pat_h, orig_raw, new_raw in all_res:
+        for r in inplace_res:
+            _, _, idx, off, csz, _, _, _, _, _, _, _, orig_raw, new_raw = r
             f.seek(off)
             if f.read(csz) != orig_raw:
                 raise RuntimeError(f"Pre-write disk mismatch at idx={idx} off=0x{off:x}")
             f.seek(off)
             f.write(new_raw)
+        if append_plan:
+            f.seek(0, os.SEEK_END)
+            assert f.tell() == orig_dat_sz, "patch.dat size changed unexpectedly before append!"
+            for _, _, exp_off, _, _, _, _, _, _, _, app_raw in append_plan:
+                assert f.tell() == exp_off
+                f.write(app_raw)
         f.flush()
         os.fsync(f.fileno())
 
-    assert os.path.getsize(dat_path) == dat_sz, "patch.dat size changed unexpectedly!"
-    assert hashlib.sha256(open(fat_path, "rb").read()).digest() == fat_sha, "patch.fat changed unexpectedly!"
+    assert os.path.getsize(dat_path) == patched_dat_sz, "patch.dat final size mismatch!"
 
-    print(f"\n[4/4] Re-reading & verifying all {len(all_res)} patched shaders from disk...")
-    verify_items = [(r[0], r[1], r[2], r[3], r[4], r[6]) for r in all_res]
-    v_tasks = [(dat_path, verify_items[k:k + chunk_sz], new_f1, new_f2, sdk_paths) for k in range(0, len(verify_items), chunk_sz)]
+    if fat_modified:
+        tmp_fat = fat_path + ".hdrfix.tmp"
+        with open(tmp_fat, "wb") as tf:
+            tf.write(new_fat_bytes)
+            tf.flush()
+            os.fsync(tf.fileno())
+        os.replace(tmp_fat, fat_path)
+        assert hashlib.sha256(open(fat_path, "rb").read()).digest() == patched_fat_sha
+    else:
+        assert hashlib.sha256(open(fat_path, "rb").read()).digest() == orig_fat_sha
+
+    print(f"\n[4/4] Re-reading & verifying all {len(work_items)} patched shaders from disk (via patch.fat)...")
+    disk_fat = {e[0]: e for e in parse_fat_entries(fat_path)}
+    verify_items = []
+    for r in inplace_res:
+        _, cat, idx, off, csz, usz, sch, _, _, _, _, pat_h, _, _ = r
+        fe = disk_fat[idx]
+        assert fe[1] == off and fe[2] == csz and fe[3] == usz and fe[4] == sch
+        verify_items.append((cat, idx, off, csz, usz, sch, pat_h))
+    for cat, idx, new_off, new_csz, new_usz, new_sch, _, _, _, pat_h, _ in append_plan:
+        fe = disk_fat[idx]
+        assert fe[1] == new_off and fe[2] == new_csz and fe[3] == new_usz and fe[4] == new_sch
+        verify_items.append((cat, idx, new_off, new_csz, new_usz, new_sch, pat_h))
+
+    v_chunk = max(1, (len(verify_items) + workers - 1) // workers)
+    v_tasks = [
+        (dat_path, verify_items[k:k + v_chunk], dither_pair, sdk_paths)
+        for k in range(0, len(verify_items), v_chunk)
+    ]
     verified = 0
     with ProcessPoolExecutor(max_workers=workers) as ex:
         for okc in ex.map(_worker_verify_disk_chunk, v_tasks):
             verified += okc
-    assert verified == len(all_res)
+    assert verified == len(work_items)
 
     if not keep_cache:
         clear_pipeline_caches()
 
-    print(f"\nSUCCESS! Patched and verified {verified} HDR PQ shaders in {time.time() - t0:.1f}s.")
-    print(f"  patch.fat : untouched")
-    print(f"  patch.dat : exact original size preserved ({dat_sz:,} bytes)")
+    print(f"\nSUCCESS! Patched and verified {verified} DX12 HDR shaders in {time.time() - t0:.1f}s.")
+    if fat_modified:
+        print(f"  patch.fat : updated ({len(append_plan)} overflow tail entries added)")
+        print(f"  patch.dat : {orig_dat_sz:,} -> {patched_dat_sz:,} bytes (+{patched_dat_sz - orig_dat_sz:,} bytes)")
+    else:
+        print("  patch.fat : untouched")
+        print(f"  patch.dat : exact original size preserved ({orig_dat_sz:,} bytes)")
     print(f"  Backup    : {backup_path}")
     print("\nReminder: Keep this patch for Single-Player / Campaign only.")
     print("          Run 'restore' (or Verify Files in Ubisoft Connect) before playing Online mode.")
@@ -1338,26 +2369,63 @@ def cmd_patch(game_dir: str, dither_mode: str, backup_path: str, keep_cache: boo
 
 def cmd_restore(game_dir: str, backup_path: str, force: bool, keep_cache: bool = False) -> None:
     check_game_not_running()
-    dat_path = os.path.join(game_dir, "data_win64", "patch.dat")
+    data_dir = os.path.join(game_dir, "data_win64")
+    dat_path = os.path.join(data_dir, "patch.dat")
+    fat_path = os.path.join(data_dir, "patch.fat")
     if not os.path.isfile(backup_path):
         raise RuntimeError(f"Backup file not found: {backup_path}")
 
+    rec_struct = struct.Struct("<IQIII32s32s")
     with open(backup_path, "rb") as bf:
-        magic, count, expected_dat_sz, _ = struct.unpack("<8sIQ32s", bf.read(52))
-        if magic != BACKUP_MAGIC:
+        magic = bf.read(8)
+        bf.seek(0)
+        if magic == BACKUP_MAGIC_V2:
+            _, count, orig_dat_sz, orig_fat_sha = struct.unpack("<8sIQ32s", bf.read(52))
+            patched_dat_sz = orig_dat_sz
+            orig_fat_bytes = b""
+            bak_flags = 0
+            patched_fat_sha = orig_fat_sha
+        elif magic == BACKUP_MAGIC_V3:
+            hdr_struct = struct.Struct("<8sIQQII32s32s")
+            (
+                _, count, orig_dat_sz, patched_dat_sz,
+                orig_fat_sz, bak_flags, orig_fat_sha, patched_fat_sha,
+            ) = hdr_struct.unpack(bf.read(hdr_struct.size))
+            orig_fat_bytes = bf.read(orig_fat_sz)
+            if orig_fat_sz and hashlib.sha256(orig_fat_bytes).digest() != orig_fat_sha:
+                raise RuntimeError("Backup file is corrupted (patch.fat SHA-256 mismatch)")
+        else:
             raise RuntimeError(f"Unrecognized backup file format: {magic!r}")
-        cur_sz = os.path.getsize(dat_path)
-        if cur_sz != expected_dat_sz:
-            raise RuntimeError(f"patch.dat size mismatch (disk={cur_sz:,}, backup expects={expected_dat_sz:,}).")
+
         records = []
         for _ in range(count):
-            idx, off, csz, usz, sch, orig_h, pat_h = struct.unpack("<IQIII32s32s", bf.read(88))
+            idx, off, csz, usz, sch, orig_h, pat_h = rec_struct.unpack(bf.read(rec_struct.size))
             orig_raw = bf.read(csz)
             if hashlib.sha256(orig_raw).digest() != orig_h:
                 raise RuntimeError(f"Backup file is corrupted at idx={idx}")
             records.append((idx, off, csz, orig_h, pat_h, orig_raw))
 
-    print(f"Verified backup integrity ({len(records)} entries). Checking patch.dat...")
+    cur_dat_sz = os.path.getsize(dat_path)
+    if cur_dat_sz not in (orig_dat_sz, patched_dat_sz) and not force:
+        raise RuntimeError(
+            f"patch.dat size mismatch (disk={cur_dat_sz:,}, backup expects {patched_dat_sz:,} or {orig_dat_sz:,})."
+        )
+    need_truncate = cur_dat_sz != orig_dat_sz
+
+    cur_fat_sha = hashlib.sha256(open(fat_path, "rb").read()).digest()
+    need_fat_restore = False
+    if bak_flags & 1:
+        if cur_fat_sha == orig_fat_sha:
+            need_fat_restore = False
+        elif cur_fat_sha == patched_fat_sha or force:
+            need_fat_restore = True
+        else:
+            raise RuntimeError(
+                "patch.fat does not match either vanilla or expected patched hash. "
+                "Re-run with --force to overwrite anyway, or use Ubisoft Connect 'Verify files'."
+            )
+
+    print(f"Verified backup integrity ({len(records)} in-place entries, fat_restore={need_fat_restore}, truncate={need_truncate}).")
     already_orig = 0
     to_restore = []
     with open(dat_path, "rb") as f:
@@ -1375,32 +2443,50 @@ def cmd_restore(game_dir: str, backup_path: str, force: bool, keep_cache: bool =
                     "Re-run with --force to overwrite anyway, or use Ubisoft Connect 'Verify files'."
                 )
 
-    if not to_restore:
-        print(f"All {already_orig} entries in patch.dat are already vanilla. Nothing to restore.")
+    if not to_restore and not need_fat_restore and not need_truncate:
+        print(f"Game archives are already vanilla ({already_orig} entries verified). Nothing to restore.")
         return
 
     try:
+        if need_fat_restore:
+            tmp_fat = fat_path + ".hdrfix.tmp"
+            with open(tmp_fat, "wb") as tf:
+                tf.write(orig_fat_bytes)
+                tf.flush()
+                os.fsync(tf.fileno())
+            os.replace(tmp_fat, fat_path)
+
         with open(dat_path, "r+b") as f:
-            for idx, off, csz, orig_h, pat_h, orig_raw in to_restore:
+            for _, off, _, _, _, orig_raw in to_restore:
                 f.seek(off)
                 f.write(orig_raw)
+            if need_truncate:
+                f.truncate(orig_dat_sz)
             f.flush()
             os.fsync(f.fileno())
     except PermissionError:
         raise PermissionError(
-            f"Permission denied writing to:\n  {dat_path}\n"
+            f"Permission denied writing to:\n  {data_dir}\n"
             "Please right-click Command Prompt / PowerShell -> 'Run as administrator' and re-run this script."
         )
 
+    # Full post-restore verification
+    assert os.path.getsize(dat_path) == orig_dat_sz, "Post-restore patch.dat size mismatch!"
+    if bak_flags & 1:
+        assert hashlib.sha256(open(fat_path, "rb").read()).digest() == orig_fat_sha, "Post-restore patch.fat hash mismatch!"
     with open(dat_path, "rb") as f:
-        for idx, off, csz, orig_h, pat_h, orig_raw in records:
+        for idx, off, csz, orig_h, _, _ in records:
             f.seek(off)
             if hashlib.sha256(f.read(csz)).digest() != orig_h:
                 raise RuntimeError(f"Post-restore verification failed at idx={idx}")
 
     if not keep_cache:
         clear_pipeline_caches()
-    print(f"\nSUCCESS! Restored {len(to_restore)} entries to exact vanilla state ({len(records)}/{len(records)} verified).")
+    print(
+        f"\nSUCCESS! Restored {len(to_restore)} in-place entries"
+        f"{', patch.fat' if need_fat_restore else ''}"
+        f"{', and truncated patch.dat' if need_truncate else ''} to exact vanilla state."
+    )
 
 
 # =============================================================================
@@ -1433,7 +2519,7 @@ def _prompt_game_dir(detected: str) -> str:
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Watch Dogs: Legion — DX12 HDR PQ Dither Fix (standalone archive patcher)."
+        description="Watch Dogs: Legion — DX12 HDR Fix (PQ Dither + 2.2 Gamma standalone archive patcher)."
     )
     parser.add_argument(
         "action",
@@ -1444,9 +2530,15 @@ def main():
     parser.add_argument("--game-dir", default="", help="Path to Watch Dogs: Legion install directory.")
     parser.add_argument(
         "--dither",
-        choices=["10bit", "off"],
+        choices=["10bit", "off", "keep"],
         default="10bit",
-        help="Target HDR PQ dither level: '10bit' (+/-0.5 LSB = 1/1024, recommended) or 'off' (~0). Default: 10bit.",
+        help="HDR PQ dither fix: '10bit' (+/-0.5 LSB = 1/1024, default), 'off' (~0), or 'keep' (do not touch).",
+    )
+    parser.add_argument(
+        "--gamma",
+        choices=["2.2", "keep"],
+        default="2.2",
+        help="HDR gamma fix: '2.2' (fix LUT/UI/particle sRGB->2.2 mismatch, default) or 'keep' (do not touch).",
     )
     parser.add_argument("--backup", default=default_backup_path(), help="Path to backup file.")
     parser.add_argument("--keep-cache", action="store_true", help="Do not rename the DX12 pipeline cache file.")
@@ -1462,30 +2554,37 @@ def main():
     interactive = args.action is None
     action = args.action
     dither_mode = args.dither
+    gamma_mode = args.gamma
 
     try:
         if interactive:
-            print("=" * 68)
-            print(" Watch Dogs: Legion — DX12 HDR PQ Dither Fix (Standalone Patcher)")
-            print("=" * 68)
+            print("=" * 72)
+            print(" Watch Dogs: Legion — DX12 HDR Fix (PQ Dither + 2.2 Gamma Patcher)")
+            print("=" * 72)
             game_dir = args.game_dir if is_valid_game_dir(args.game_dir) else _prompt_game_dir(detect_game_dir())
             print("\nChoose an action:")
-            print("  1) Patch game (10-bit +/-0.5 LSB dither — recommended, matches SDR)")
-            print("  2) Patch game (disable HDR PQ dither completely)")
-            print("  3) Restore vanilla game files from backup")
-            print("  4) Check current patch status")
-            print("  5) Dry-run test (verify without modifying any files)")
-            choice = input("\nSelect [1-5]: ").strip()
+            print("  1) Patch game: Full HDR Fix — 10-bit dither + 2.2 gamma (recommended)")
+            print("  2) Patch game: Full HDR Fix — dither OFF + 2.2 gamma")
+            print("  3) Patch game: HDR PQ dither fix only (10-bit, keep vanilla gamma)")
+            print("  4) Patch game: HDR 2.2 gamma fix only (keep current dither)")
+            print("  5) Restore vanilla game files from backup")
+            print("  6) Check current patch status")
+            print("  7) Dry-run test (verify full fix without modifying any files)")
+            choice = input("\nSelect [1-7]: ").strip()
             if choice == "1":
-                action, dither_mode = "patch", "10bit"
+                action, dither_mode, gamma_mode = "patch", "10bit", "2.2"
             elif choice == "2":
-                action, dither_mode = "patch", "off"
+                action, dither_mode, gamma_mode = "patch", "off", "2.2"
             elif choice == "3":
-                action = "restore"
+                action, dither_mode, gamma_mode = "patch", "10bit", "keep"
             elif choice == "4":
-                action = "status"
+                action, dither_mode, gamma_mode = "patch", "keep", "2.2"
             elif choice == "5":
-                action, dither_mode = "dry-run", "10bit"
+                action = "restore"
+            elif choice == "6":
+                action = "status"
+            elif choice == "7":
+                action, dither_mode, gamma_mode = "dry-run", "10bit", "2.2"
             else:
                 print("Cancelled.")
                 return
@@ -1501,9 +2600,9 @@ def main():
         if action == "status":
             cmd_status(game_dir, args.workers)
         elif action == "dry-run":
-            cmd_patch(game_dir, dither_mode, args.backup, args.keep_cache, dry_run=True, workers=args.workers)
+            cmd_patch(game_dir, dither_mode, gamma_mode, args.backup, args.keep_cache, dry_run=True, workers=args.workers)
         elif action == "patch":
-            cmd_patch(game_dir, dither_mode, args.backup, args.keep_cache, dry_run=False, workers=args.workers)
+            cmd_patch(game_dir, dither_mode, gamma_mode, args.backup, args.keep_cache, dry_run=False, workers=args.workers)
         elif action == "restore":
             cmd_restore(game_dir, args.backup, args.force, args.keep_cache)
 
