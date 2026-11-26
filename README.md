@@ -22,7 +22,7 @@ SV_Target.rgb = color + (0.03125f - saturate(color) * 0.015625f) * (GlobalNoiseS
 - Across bright skies and smooth gradients, this injects roughly `±11` full 10-bit PQ steps of repeating, screen-locked tiled grain — even with DLSS off.
 - In SDR, the engine uses normal `±0.5/255` (±0.5 LSB) sRGB dithering, which is invisible.
 
-### 2. HDR Gamma / EOTF Mismatch — Washed-Out Shadows (932 HDR shaders)
+### 2. HDR Gamma / EOTF Mismatch, Washed-Out Shadows (932 HDR shaders)
 
 Watch Dogs: Legion's color-grading LUTs and UI assets are authored for **sRGB-encoded output displayed on a 2.2-gamma monitor**, where linear color `x` produces physical light `pow(sRGB_OETF(x), 2.2)`. In HDR mode, Ubisoft's shaders omit or misapply that conversion across **4 shader groups**:
 
