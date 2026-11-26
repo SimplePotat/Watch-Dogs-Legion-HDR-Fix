@@ -67,7 +67,7 @@ Peak highlight luminance and midtone exposure are preserved; only the washed-out
 
 ## Requirements
 
-- **Python 3.8+** (standard library only — **no `pip install` and no Windows SDK required**).
+- **Python 3.8+** (standard library only **no `pip install` and no Windows SDK required**).
 - *Watch Dogs: Legion* (PC DX12, Ubisoft Connect / Steam / Epic).
 
 ---
