@@ -1,0 +1,7 @@
+# Backup files created by the patcher
+*.bin
+*.bak
+
+# Python bytecode
+__pycache__/
+*.py[cod]
