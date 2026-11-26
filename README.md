@@ -114,7 +114,6 @@ python wdl_hdr_dither_fix.py patch --game-dir "D:\Games\Watch Dogs Legion"
 
 ## Notes & Safety
 
-- **Single-Player / Campaign only:** Restore vanilla files (`python wdl_hdr_dither_fix.py restore` or Ubisoft Connect **Verify files**) before launching **Online mode**, as BattlEye checks archive integrity.
 - **Switching options / upgrading from v1.0:** If you already have a backup from an earlier run, run `python wdl_hdr_dither_fix.py restore` first (takes ~2 seconds; backwards-compatible with v1.0 `WDLBAK02` backups), delete or move the old backup file, and run `patch` with your desired flags so your backup always holds pristine vanilla files.
 - **First launch after patching:** Because the old DX12 pipeline cache is moved aside (`*_pipelines.bin.bak`), expect brief shader/PSO compilation stutter for the first minute while fresh pipelines cache.
 - **Game updates / Verify Files:** Verifying game files in Ubisoft Connect or Steam will cleanly revert `patch.dat` and `patch.fat` to vanilla.
